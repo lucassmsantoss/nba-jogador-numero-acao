@@ -1,0 +1,13 @@
+train: ../train/images
+val: ../valid/images
+test: ../test/images
+
+nc: 10
+names: ['ball', 'ball-in-basket', 'number', 'player', 'player-in-possession', 'player-jump-shot', 'player-layup-dunk', 'player-shot-block', 'referee', 'rim']
+
+roboflow:
+  workspace: lucas-medeiros-dos-santos
+  project: basketball-player-detection-3-ycjdo-54uku
+  version: dataset
+  license: CC BY 4.0
+  url: https://app.roboflow.com/lucas-medeiros-dos-santos/basketball-player-detection-3-ycjdo-54uku/dataset

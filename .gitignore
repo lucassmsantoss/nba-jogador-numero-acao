@@ -1,0 +1,29 @@
+# dados e resultados pesados (dataset no Roboflow; o resto é recriado pelos notebooks)
+data/*
+!data/.gitkeep
+!data/data.yaml
+!data/README.roboflow.txt
+data_numeros/
+runs/*
+!runs/.gitkeep
+videos/entrada/*
+videos/saida/*
+!videos/entrada/.gitkeep
+!videos/saida/.gitkeep
+*.pt
+*.onnx
+*.mp4
+
+# exceções: pesos finais e vídeo de demonstração vão para o repositório
+!modelos/*.pt
+!videos/saida/video_final.mp4
+!videos/saida/resumo_video_final.csv
+
+# chaves
+.env
+*.key
+
+# python
+__pycache__/
+.ipynb_checkpoints/
+.venv/

@@ -1,0 +1,12 @@
+# PyTorch com CUDA deve ser instalado antes (ver docs/04_ambiente_windows.md):
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+ultralytics>=8.4.212
+lapx
+easyocr
+opencv-python
+numpy
+pandas
+matplotlib
+pyyaml
+tabulate
+jupyterlab
