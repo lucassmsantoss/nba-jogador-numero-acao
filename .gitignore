@@ -18,6 +18,9 @@ videos/saida/*
 !modelos/*.pt
 !videos/saida/video_final.mp4
 !videos/saida/resumo_video_final.csv
+!videos/saida/video_continuo.mp4
+!videos/saida/resumo_video_continuo.csv
+!videos/saida/generalizacao_sportsmot.csv
 
 # chaves
 .env

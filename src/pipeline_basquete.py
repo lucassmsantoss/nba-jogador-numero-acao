@@ -103,32 +103,53 @@ def clean_digits(text, max_digits=2):
 
 
 class NumberVoter:
-    """Acumula leituras de OCR por jogador e decide o número final por votação ponderada."""
+    """Acumula leituras de OCR por jogador e decide o número final por votação ponderada.
 
-    def __init__(self, min_votes=2, settle_votes=6):
+    Dois níveis de certeza:
+    - CONFIRMADO (best): o número mais votado tem pelo menos `min_votes` leituras com confiança >= `conf_alta`;
+    - PROVÁVEL (provavel): ainda não confirmado, mas o número mais votado tem pelo menos `min_votes_provavel`
+      leituras de qualquer confiança aceita. No vídeo aparece com "?" (ex.: "#31?").
+    Com conf_alta=0 o comportamento é o da versão antiga (todas as leituras contam como confirmação).
+    """
+
+    def __init__(self, min_votes=2, settle_votes=6, conf_alta=0.0, min_votes_provavel=2):
         self.min_votes = min_votes
         self.settle_votes = settle_votes
+        self.conf_alta = conf_alta
+        self.min_votes_provavel = min_votes_provavel
         self.weight = defaultdict(lambda: defaultdict(float))
         self.count = defaultdict(Counter)
+        self.alta = defaultdict(Counter)  # leituras de alta confiança
 
     def add(self, tid, text, conf):
         self.weight[tid][text] += float(conf)
         self.count[tid][text] += 1
+        if conf >= self.conf_alta:
+            self.alta[tid][text] += 1
 
-    def best(self, tid):
+    def _mais_votado(self, tid):
         if tid not in self.weight:
             return None
-        text = max(self.weight[tid], key=self.weight[tid].get)
-        if self.count[tid][text] < self.min_votes:
+        return max(self.weight[tid], key=self.weight[tid].get)
+
+    def best(self, tid):
+        """Número confirmado (ou None)."""
+        text = self._mais_votado(tid)
+        if text is None or self.alta[tid][text] < self.min_votes:
+            return None
+        return text
+
+    def provavel(self, tid):
+        """Número provável, ainda não confirmado (ou None)."""
+        text = self._mais_votado(tid)
+        if text is None or self.best(tid) is not None or self.count[tid][text] < self.min_votes_provavel:
             return None
         return text
 
     def settled(self, tid):
         """Quando já há consenso forte, dá para parar de rodar OCR nesse jogador."""
-        if tid not in self.count:
-            return False
         text = self.best(tid)
-        return text is not None and self.count[tid][text] >= self.settle_votes
+        return text is not None and self.alta[tid][text] >= self.settle_votes
 
     def tracks(self):
         return list(self.weight.keys())
@@ -188,6 +209,172 @@ class ActionSmoother:
         return None
 
 
+# --------------------------------------------------------------------------- posse de bola
+class PosseDeBola:
+    """Decide UM jogador com a bola por vez, sem piscar.
+
+    - O dono atual continua com a bola enquanto for visto como `player-in-possession` pelo menos uma vez a cada
+      `segurar` quadros. No drible a classe some por alguns quadros, e isso não tira a posse.
+    - Outro jogador só assume a posse depois de aparecer com a bola em `confirmar` dos últimos `janela` quadros
+      (passe, roubo ou rebote). Se ninguém está com a bola, 2 aparições bastam.
+    """
+
+    def __init__(self, confirmar=3, janela=8, segurar=30):
+        self.confirmar, self.segurar = confirmar, segurar
+        self.hist = deque(maxlen=janela)
+        self.dono = None
+        self.visto = -10 ** 9
+
+    def update(self, i, candidatos):
+        """candidatos: {track_id: confiança} dos jogadores detectados como `player-in-possession` no quadro i."""
+        self.hist.append(set(candidatos))
+        if self.dono is not None and self.dono in candidatos:
+            self.visto = i
+        else:
+            contagem = Counter(t for quadro in self.hist for t in quadro)
+            n_dono = contagem.pop(self.dono, 0) if self.dono is not None else 0
+            if contagem:
+                tid, n = contagem.most_common(1)[0]
+                # sem dono, 2 aparições bastam; para TIRAR a bola de alguém é preciso `confirmar` aparições
+                # E aparecer mais vezes que o dono na janela (evita o pisca-pisca entre dois jogadores colados)
+                if n >= (2 if self.dono is None else self.confirmar) and n > n_dono:
+                    self.dono, self.visto = tid, i
+        if self.dono is not None and i - self.visto > self.segurar:
+            self.dono = None
+        return self.dono
+
+
+# --------------------------------------------------------------------------- confirmação do toco
+def _bola_perto_das_maos(bola, jogador):
+    """Centro da bola na região das mãos/acima da cabeça do jogador (metade de cima da caixa, com folga)."""
+    x1, y1, x2, y2 = jogador
+    w, h = x2 - x1, y2 - y1
+    cx, cy = (bola[0] + bola[2]) / 2, (bola[1] + bola[3]) / 2
+    return (x1 - 0.3 * w <= cx <= x2 + 0.3 * w) and (y1 - 0.4 * h <= cy <= y1 + 0.5 * h)
+
+
+def confirmar_tocos(per_frame, fps, folga=3, segundos_cesta=2.0):
+    """Mantém a ação "toco" só quando há indício de contato com a bola.
+
+    O detector marca `player-shot-block` sempre que um defensor salta contra o arremessador. Como as caixas não
+    mostram o toque, usamos duas regras: (1) a bola precisa aparecer perto das mãos do defensor durante o lance
+    (com `folga` quadros antes e depois) e (2) não pode haver cesta (`ball-in-basket`) logo depois. Lances que
+    não passam nas duas regras perdem o rótulo de toco. Retorna (confirmados, descartados).
+    """
+    quadros_toco = defaultdict(list)
+    for i, dets in enumerate(per_frame):
+        for d in dets:
+            if d.get("action") == "toco" and d.get("id") is not None:
+                quadros_toco[d["id"]].append(i)
+    cestas = [i for i, dets in enumerate(per_frame) if any(d["name"] == "ball-in-basket" for d in dets)]
+
+    confirmados = descartados = 0
+    for tid, quadros in quadros_toco.items():
+        grupos, atual = [], [quadros[0]]
+        for q in quadros[1:]:
+            if q - atual[-1] > 1:
+                grupos.append(atual)
+                atual = []
+            atual.append(q)
+        grupos.append(atual)
+        for g in grupos:
+            bola_perto = False
+            for i in range(max(0, g[0] - folga), min(len(per_frame), g[-1] + folga + 1)):
+                defensor = next((d for d in per_frame[i] if d.get("id") == tid), None)
+                if defensor is not None and any(b["name"] == "ball" and _bola_perto_das_maos(b["box"], defensor["box"])
+                                                for b in per_frame[i]):
+                    bola_perto = True
+                    break
+            cesta_depois = any(g[-1] < c <= g[-1] + segundos_cesta * fps for c in cestas)
+            if bola_perto and not cesta_depois:
+                confirmados += 1
+                continue
+            descartados += 1
+            for i in g:
+                for d in per_frame[i]:
+                    if d.get("id") == tid and d.get("action") == "toco":
+                        d["action"] = None
+    return confirmados, descartados
+
+
+# --------------------------------------------------------------------------- número estável por jogador
+def atribuir_numeros(voter, trilhas, fps, unico=True, herdar_seg=0.0, mostrar_provavel=False, certeza=None):
+    """Número exibido para cada ID no vídeo inteiro (não muda de um quadro para outro).
+
+    unico: dois IDs que aparecem ao mesmo tempo não recebem o mesmo número; fica o de mais votos.
+    herdar_seg: um ID sem número que começa até `herdar_seg` segundos depois e perto de onde um ID numerado
+                sumiu herda o número (o rastreador perdeu o jogador por oclusão e criou um ID novo).
+    trilhas: {id: {"ini": quadro, "fim": quadro, "box_ini": caixa, "box_fim": caixa}}
+    mostrar_provavel: também atribui números prováveis (não confirmados).
+    Retorna {id: número} e preenche `certeza` (se dado) com {id: True para confirmado, False para provável}.
+    """
+    certeza = {} if certeza is None else certeza
+    candidato = {}
+    for t in trilhas:
+        n = voter.best(t)
+        if n is not None:
+            candidato[t] = (n, True)
+        elif mostrar_provavel and voter.provavel(t) is not None:
+            candidato[t] = (voter.provavel(t), False)
+    numeros = {}
+    if unico:
+        ocupado = defaultdict(list)  # número -> [(ini, fim)] dos IDs que já o receberam
+        # confirmados primeiro, depois os de mais votos
+        for t in sorted(candidato, key=lambda t: (not candidato[t][1], -voter.weight[t][candidato[t][0]])):
+            (n, conf), ini, fim = candidato[t], trilhas[t]["ini"], trilhas[t]["fim"]
+            if any(not (fim < a or ini > b) for a, b in ocupado[n]):
+                continue
+            ocupado[n].append((ini, fim))
+            numeros[t], certeza[t] = n, conf
+    else:
+        for t, (n, conf) in candidato.items():
+            numeros[t], certeza[t] = n, conf
+
+    if herdar_seg:
+        gap = herdar_seg * fps
+        for t in sorted(trilhas, key=lambda t: trilhas[t]["ini"]):
+            if t in numeros:
+                continue
+            tr = trilhas[t]
+            melhor = None
+            for u, n in numeros.items():
+                tu = trilhas[u]
+                if not (0 < tr["ini"] - tu["fim"] <= gap):
+                    continue
+                (ax, ay), (bx, by) = _center(tu["box_fim"]), _center(tr["box_ini"])
+                dist = ((ax - bx) ** 2 + (ay - by) ** 2) ** 0.5
+                if dist > 1.5 * (tu["box_fim"][3] - tu["box_fim"][1]):
+                    continue
+                if unico and any(v != u and m == n and not (tr["fim"] < trilhas[v]["ini"] or tr["ini"] > trilhas[v]["fim"])
+                                 for v, m in numeros.items()):
+                    continue
+                if melhor is None or dist < melhor[0]:
+                    melhor = (dist, n, certeza.get(u, True))
+            if melhor:
+                numeros[t], certeza[t] = melhor[1], melhor[2]
+    return numeros
+
+
+def _eventos(per_frame, fps, numeros):
+    """Lista de eventos (mudança de ação e troca de posse) a partir das detecções já pós-processadas."""
+    eventos, ativo, dono_ant = [], {}, None
+    for i, dets in enumerate(per_frame):
+        for d in dets:
+            tid = d.get("id")
+            if d["name"] not in PLAYER_LIKE or tid is None:
+                continue
+            act = d.get("action")
+            if act and ativo.get(tid) != act:
+                eventos.append({"quadro": i, "tempo_s": round(i / fps, 2), "jogador_id": tid,
+                                "numero_final": numeros.get(tid), "acao": act})
+            ativo[tid] = act
+            if d.get("posse") and tid != dono_ant:
+                eventos.append({"quadro": i, "tempo_s": round(i / fps, 2), "jogador_id": tid,
+                                "numero_final": numeros.get(tid), "acao": "posse"})
+                dono_ant = tid
+    return eventos
+
+
 # --------------------------------------------------------------------------- desenho
 # Nomes sem acento: o cv2.putText não desenha acentos.
 NOMES_PT = {
@@ -221,14 +408,57 @@ def _draw_label(img, text, x, y, color):
                 (0, 0, 0) if claro else (255, 255, 255), th, cv2.LINE_AA)
 
 
-def _draw_frame(frame, records, voter, show_number_boxes=True):
+def _numeros_do_quadro(records, voter, numero_unico):
+    """Número a exibir para cada ID de jogador neste quadro.
+
+    Com numero_unico=True, um mesmo número não aparece em dois jogadores ao mesmo tempo: fica com o ID que
+    tem mais votos (peso somado das leituras) para aquele número; os outros aparecem sem número.
+    """
+    numeros = {}
+    for rec in records:
+        tid = rec.get("id")
+        if rec["name"] in PLAYER_LIKE and tid is not None:
+            numeros[tid] = voter.best(tid)
+    if numero_unico:
+        dono = {}
+        for tid, num in numeros.items():
+            if num is None:
+                continue
+            peso = voter.weight[tid][num]
+            if num not in dono or peso > dono[num][1]:
+                dono[num] = (tid, peso)
+        numeros = {tid: (num if num is not None and dono[num][0] == tid else None)
+                   for tid, num in numeros.items()}
+    return numeros
+
+
+def _draw_legenda(frame):
+    """Legenda pequena no canto superior esquerdo explicando "#31" x "#31?"."""
+    s = _escala(frame)
+    font, fs, th = cv2.FONT_HERSHEY_SIMPLEX, 0.6 * s, max(1, int(round(1.5 * s)))
+    linhas = ["#31  = numero confirmado", "#31? = numero provavel (duvida)"]
+    alt = int(26 * s)
+    larg = max(cv2.getTextSize(t, font, fs, th)[0][0] for t in linhas) + int(16 * s)
+    sobre = frame.copy()
+    cv2.rectangle(sobre, (int(8 * s), int(8 * s)), (int(8 * s) + larg, int(8 * s) + alt * len(linhas) + int(8 * s)),
+                  (0, 0, 0), -1)
+    cv2.addWeighted(sobre, 0.55, frame, 0.45, 0, frame)
+    for k, t in enumerate(linhas):
+        cv2.putText(frame, t, (int(16 * s), int(8 * s) + alt * (k + 1)), font, fs, (255, 255, 255), th, cv2.LINE_AA)
+
+
+def _draw_frame(frame, records, voter, show_number_boxes=True, numero_unico=False, mostrar_conf_jogador=True,
+                numeros=None, certeza=None, legenda=False):
     """Desenha todas as detecções (como os exemplos do notebook 01) + número do jogador e ação.
 
     Jogador: "#32 com a bola 0.94" (número votado + estado/ação + confiança); sem número: "jogador 0.88".
+    Com mostrar_conf_jogador=False a confiança some da etiqueta dos jogadores ("#32 com a bola").
     Demais classes: "bola 0.75", "aro 0.69", "arbitro 0.88".
     """
     s = _escala(frame)
     esp = max(2, int(round(3 * s)))
+    if numeros is None:  # sem atribuição estável: decide quadro a quadro (versão antiga)
+        numeros = _numeros_do_quadro(records, voter, numero_unico)
     # objetos primeiro, jogadores por último (as etiquetas dos jogadores ficam por cima)
     for rec in sorted(records, key=lambda r: r["name"] in PLAYER_LIKE):
         x1, y1, x2, y2 = [int(round(v)) for v in rec["box"]]
@@ -239,22 +469,25 @@ def _draw_frame(frame, records, voter, show_number_boxes=True):
             continue
         if name in PLAYER_LIKE:
             action = rec.get("action")
+            com_bola = rec.get("posse", name == POSSESSION_CLASS)  # "posse" existe quando a posse estável está ligada
             if action:
                 color = COLORS["action"]
-            elif name == POSSESSION_CLASS:
+            elif com_bola:
                 color = COLORS["possession"]
             else:
                 color = COLORS["player"]
-            tid = rec.get("id")
-            num = voter.best(tid) if tid is not None else None
-            partes = [f"#{num}"] if num else []
-            partes.append(action or NOMES_PT.get(name, name))
-            label = " ".join(partes) + f" {conf:.2f}"
+            num = numeros.get(rec.get("id"))
+            duvida = certeza is not None and num is not None and not certeza.get(rec.get("id"), True)
+            partes = [f"#{num}?" if duvida else f"#{num}"] if num else []
+            partes.append(action or ("com a bola" if com_bola else "jogador"))
+            label = " ".join(partes) + (f" {conf:.2f}" if mostrar_conf_jogador else "")
         else:
             color = COLORS.get(name, (200, 200, 200))
             label = f"{NOMES_PT.get(name, name)} {conf:.2f}"
         cv2.rectangle(frame, (x1, y1), (x2, y2), color, esp)
         _draw_label(frame, label, x1, y1, color)
+    if legenda:
+        _draw_legenda(frame)
 
 
 # --------------------------------------------------------------------------- utilidades
@@ -318,6 +551,9 @@ def processar_video(weights, video_in, video_out, conf=0.25, imgsz=640, device=N
                     tracker="bytetrack.yaml", usar_ocr=True, ocr_every=3, ocr_pad=0.15,
                     min_votes=2, action_window=7, action_min_hits=3, action_hold=12,
                     max_frames=None, csv_out=None, mostrar_caixas_numero=True,
+                    numero_unico=False, mostrar_conf_jogador=True,
+                    ocr_conf_min=0.0, ocr_conf_provavel=None, herdar_numero_seg=0.0, track_buffer=None,
+                    posse_estavel=False, confirmar_toco=False, nms_agnostico=False,
                     pesos_numero=None, numero_imgsz=320, numero_conf=0.25,
                     limiares_classe=None, max_arbitros=3):
     """Roda o pipeline completo e salva o vídeo anotado em `video_out`.
@@ -327,6 +563,17 @@ def processar_video(weights, video_in, video_out, conf=0.25, imgsz=640, device=N
     pesos_numero: pesos do 2º detector (número dentro do recorte do jogador). Se None, usa as caixas
                   `number` do detector principal (versão 1, que quase não acha números).
     limiares_classe / max_arbitros: filtro de falsos árbitros (ver filtrar_deteccoes).
+    numero_unico: o mesmo número não aparece em dois jogadores no mesmo quadro (fica o de mais votos).
+    mostrar_conf_jogador: False tira a confiança da etiqueta dos jogadores (vídeo mais limpo).
+    ocr_conf_min: confiança do OCR que conta para CONFIRMAR um número (ex.: 0,6).
+    ocr_conf_provavel: se informado (ex.: 0,3), leituras entre esse valor e ocr_conf_min também entram na votação e
+                       podem gerar um número PROVÁVEL, mostrado com "?" ("#31?"), com legenda no vídeo.
+    herdar_numero_seg: um ID novo que surge perto de onde um ID numerado sumiu (até N s) herda o número.
+    track_buffer: quantos quadros o ByteTrack espera antes de descartar um jogador perdido (padrão dele: 30).
+    posse_estavel: um único jogador com a bola, sem piscar no drible (ver PosseDeBola).
+    confirmar_toco: só mantém "toco" com a bola perto das mãos do defensor e sem cesta logo depois.
+    nms_agnostico: uma caixa por pessoa. Sem isso o detector pode desenhar duas caixas na mesma pessoa ("player" e
+                   "player-in-possession"), o rastreador cria dois IDs e a posse/número pulam entre eles.
     """
     import torch
     from ultralytics import YOLO
@@ -340,7 +587,8 @@ def processar_video(weights, video_in, video_out, conf=0.25, imgsz=640, device=N
     model = YOLO(str(weights))
     names = model.names
     reader = NumberReader(use_gpu=(device != "cpu")) if usar_ocr else None
-    voter = NumberVoter(min_votes=min_votes)
+    conf_entrada = ocr_conf_min if ocr_conf_provavel is None else min(ocr_conf_provavel, ocr_conf_min)
+    voter = NumberVoter(min_votes=min_votes, conf_alta=ocr_conf_min)
     det_numero = None
     if pesos_numero is not None and usar_ocr:
         import sys
@@ -365,12 +613,22 @@ def processar_video(weights, video_in, video_out, conf=0.25, imgsz=640, device=N
         total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         cap.release()
 
+        if track_buffer is not None and str(tracker).endswith("bytetrack.yaml"):
+            # cópia da configuração padrão do ByteTrack com um "track_buffer" maior: o jogador que some atrás de
+            # outro por alguns instantes volta com o MESMO ID (e o mesmo número)
+            import yaml
+            from ultralytics.utils import ROOT as ULTRA_ROOT
+            cfg_trk = yaml.safe_load(open(ULTRA_ROOT / "cfg" / "trackers" / "bytetrack.yaml", encoding="utf-8"))
+            cfg_trk["track_buffer"] = int(track_buffer)
+            tracker = str(tmp / "bytetrack_basquete.yaml")
+            yaml.safe_dump(cfg_trk, open(tracker, "w", encoding="utf-8"))
+        posse = PosseDeBola() if posse_estavel else None
+        trilhas = {}
+
         # ---------------- passada 1: inferência, rastreamento, OCR e suavização de ação
         stream = model.track(source=str(local_in), stream=True, persist=True, tracker=tracker,
-                             conf=conf, imgsz=imgsz, device=device, verbose=False)
+                             conf=conf, imgsz=imgsz, device=device, verbose=False, agnostic_nms=nms_agnostico)
         per_frame = []
-        events = []
-        active = {}  # tid -> ação atualmente ativa (para registrar só a transição)
         for i, result in enumerate(stream):
             if max_frames is not None and i >= max_frames:
                 break
@@ -389,7 +647,7 @@ def processar_video(weights, video_in, video_out, conf=0.25, imgsz=640, device=N
                     nbox, nconf = achado
                     dets.append({"box": nbox, "name": "number", "conf": nconf, "id": None})
                     text, c = reader.read(_crop(result.orig_img, nbox, ocr_pad))
-                    if text:
+                    if text and c >= conf_entrada:
                         voter.add(tid, text, c)
             elif reader is not None and i % ocr_every == 0 and numbers and tracked:
                 links = link_numbers_to_players([n["box"] for n in numbers], tracked)
@@ -407,19 +665,31 @@ def processar_video(weights, video_in, video_out, conf=0.25, imgsz=640, device=N
                     d["action"] = None
                     continue
                 raw = ACTION_LABELS.get(d["name"])
-                act = smoother.update(tid, raw, i)
-                d["action"] = act
-                if act and active.get(tid) != act:
-                    events.append({"quadro": i, "tempo_s": round(i / fps, 2), "jogador_id": tid, "acao": act})
-                active[tid] = act
+                d["action"] = smoother.update(tid, raw, i)
+                tr = trilhas.setdefault(tid, {"ini": i, "box_ini": d["box"]})
+                tr["fim"], tr["box_fim"] = i, d["box"]
+
+            # posse de bola estável: um dono por vez
+            if posse is not None:
+                cand = {d["id"]: d["conf"] for d in players if d["id"] is not None and d["name"] == POSSESSION_CLASS}
+                dono = posse.update(i, cand)
+                for d in players:
+                    d["posse"] = d["id"] is not None and d["id"] == dono
             per_frame.append(dets)
             if i % 50 == 0:
                 print(f"[passada 1] quadro {i}/{total}")
 
-        # ---------------- números finais
-        finais = {tid: voter.best(tid) for tid in voter.tracks()}
-        for ev in events:
-            ev["numero_final"] = finais.get(ev["jogador_id"])
+        # ---------------- pós-processamento: toco confirmado, número estável por ID e eventos
+        tocos = confirmar_tocos(per_frame, fps) if confirmar_toco else None
+        if tocos is not None:
+            print(f"Tocos confirmados: {tocos[0]} | descartados (sem bola perto ou com cesta depois): {tocos[1]}")
+        certeza = {}
+        numeros = atribuir_numeros(voter, trilhas, fps, unico=numero_unico, herdar_seg=herdar_numero_seg,
+                                   mostrar_provavel=ocr_conf_provavel is not None, certeza=certeza)
+        # no resumo, o número provável aparece com "?" (ex.: "31?")
+        finais = {tid: (None if numeros.get(tid) is None else numeros[tid] + ("" if certeza.get(tid, True) else "?"))
+                  for tid in set(voter.tracks()) | set(numeros)}
+        events = _eventos(per_frame, fps, finais)
 
         # ---------------- passada 2: desenhar
         raw_out = tmp / "saida_raw.mp4"
@@ -429,7 +699,9 @@ def processar_video(weights, video_in, video_out, conf=0.25, imgsz=640, device=N
             ok, frame = cap.read()
             if not ok:
                 break
-            _draw_frame(frame, dets, voter, show_number_boxes=mostrar_caixas_numero)
+            _draw_frame(frame, dets, voter, show_number_boxes=mostrar_caixas_numero,
+                        numero_unico=numero_unico, mostrar_conf_jogador=mostrar_conf_jogador, numeros=numeros,
+                        certeza=certeza, legenda=ocr_conf_provavel is not None)
             writer.write(frame)
             if i % 50 == 0:
                 print(f"[passada 2] quadro {i}/{len(per_frame)}")

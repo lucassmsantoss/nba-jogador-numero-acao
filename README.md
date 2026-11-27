@@ -1,4 +1,4 @@
-# Jogador, número da camisa e ação em partidas da NBA com YOLO26
+# Jogador, número da camisa e ação em partidas de basquete com YOLO26
 
 **Trabalho Final – Visão Computacional (PPGTI3007), PPGTI/UFRN, 2026.2**
 Prof. Helton Maia · Aluno: Lucas Medeiros dos Santos
@@ -7,24 +7,26 @@ Categoria do trabalho: **Detecção de Objetos** (com rastreamento e leitura de 
 
 | | |
 |---|---|
-| Dataset | [basketball-player-detection-3](https://universe.roboflow.com/roboflow-jvuqo/basketball-player-detection-3-ycjdo) (Roboflow Universe, CC BY 4.0) |
-| Vídeo de demonstração | [`videos/saida/video_final.mp4`](videos/saida/video_final.mp4) |
+| Dataset de treino | [basketball-player-detection-3](https://universe.roboflow.com/roboflow-jvuqo/basketball-player-detection-3-ycjdo) (Roboflow Universe, CC BY 4.0) |
+| Dataset de generalização | [SportsMOT](https://huggingface.co/datasets/MCG-NJU/SportsMOT) (Cui et al., ICCV 2023, CC BY-NC 4.0) |
+| Vídeos de demonstração | [`videos/saida/video_final.mp4`](videos/saida/video_final.mp4) (trechos do teste) · [`videos/saida/video_continuo.mp4`](videos/saida/video_continuo.mp4) (40 s contínuos, jogo inédito) |
 | Modelos finais | [`modelos/`](modelos/) |
-| Como reproduzir | [seção 5](#5-como-reproduzir) |
+| Como reproduzir | [seção 6](#6-como-reproduzir) |
 
 ---
 
 ## Resumo
 
-Este trabalho constrói um sistema que, a partir de imagens de transmissão de jogos da NBA, localiza jogadores, árbitros,
-bola e aro, identifica a **ação** do jogador (posse de bola, arremesso, toco) e lê o **número da camisa**, produzindo um
-vídeo anotado da jogada. O detector principal é um YOLO26 ajustado (*fine-tuning*) em 654 imagens. O diagnóstico do
+Este trabalho desenvolve um sistema que, a partir de vídeo de transmissão de basquete, localiza jogadores, árbitros, bola
+e aro, reconhece a **ação** do jogador (posse de bola, arremesso, toco), lê o **número da camisa** e gera um vídeo anotado
+da jogada. O detector principal é um YOLO26 ajustado (*fine-tuning*) em 654 imagens de jogos da NBA. O diagnóstico do
 primeiro modelo mostrou que ele **não encontrava nenhum número de camisa** (mAP = 0) e confundia torcedores com árbitros.
-Para o número, propusemos uma **detecção em duas etapas** (pessoa → recorte em resolução cheia → detector de número), que
-achou 93% dos números do teste; para os árbitros, um filtro de confiança e de quantidade zerou os falsos positivos. Entre os
-experimentos, o **YOLO26s a 640 px** foi o melhor detector (mAP50-95 de 0,60 no teste, contra 0,43 do baseline). A leitura
-do número por OCR acertou 46% dos recortes isolados (84% quando consegue ler), e a votação ao longo dos quadros do vídeo
-compensa parte dessas falhas.
+Para o número, foi proposta uma **detecção em duas etapas** (pessoa → recorte em resolução cheia → detector de número),
+que encontrou 93% dos números do teste; para os árbitros, um filtro de confiança e de quantidade eliminou os falsos
+positivos. Entre os experimentos, o **YOLO26s a 640 px** foi o melhor detector (mAP50-95 de 0,60 no teste, contra 0,43 do
+baseline). Em vídeos contínuos de jogos **nunca vistos no treino** (basquete feminino da FIBA e universitário da NCAA, do
+dataset SportsMOT), a detecção de jogadores manteve precisão e recall entre 0,93 e 0,96. O ponto fraco do sistema é a
+**identidade ao longo do tempo** (troca de IDs e leitura do número), discutido na análise crítica.
 
 ---
 
@@ -34,8 +36,8 @@ compensa parte dessas falhas.
 
 Em análise esportiva, saber **quem** é cada jogador e **o que** ele está fazendo em cada momento é a base para estatísticas
 automáticas (arremessos por jogador, tempo de posse, tocos), para gerar destaques e para apoiar a arbitragem. Em vídeo de
-transmissão isso é difícil: a câmera é aberta, os jogadores são pequenos, se sobrepõem o tempo todo, e o número da camisa
-ocupa poucos pixels e muitas vezes está de lado, borrado ou escondido.
+transmissão isso é difícil: a câmera é aberta e se move, os jogadores são pequenos e se sobrepõem o tempo todo, e o número
+da camisa ocupa poucos pixels e muitas vezes está de lado, borrado ou encoberto.
 
 ### 1.2 Objetivo
 
@@ -52,6 +54,7 @@ Desenvolver um pipeline de visão computacional que, para cada quadro de uma jog
 - Qual o desempenho de um YOLO pequeno treinado com apenas 654 imagens, e quais classes são fáceis ou difíceis?
 - Um modelo maior ou uma resolução de entrada maior melhoram objetos pequenos (bola, número)?
 - Como detectar e ler um número de ~25 px em imagens 1920x1080 com uma GPU de 4 GB?
+- O sistema generaliza para jogos, ligas e arenas que não estavam no treino?
 
 ---
 
@@ -59,10 +62,10 @@ Desenvolver um pipeline de visão computacional que, para cada quadro de uma jog
 
 ### 2.1 Dados
 
-O dataset **basketball-player-detection-3** (Roboflow Universe, licença CC BY 4.0) tem **654 imagens** 1920x1080 tiradas de
-21 trechos curtos de transmissões de jogos dos playoffs do Boston Celtics (contra New York Knicks e Orlando Magic), anotadas
-com caixas em 10 classes. A divisão do autor é feita **por trecho de vídeo**, então nenhum trecho aparece em mais de um
-conjunto (sem vazamento): **464 treino, 96 validação e 94 teste** (o teste tem 3 trechos).
+**Treino e teste.** O dataset **basketball-player-detection-3** (Roboflow Universe, CC BY 4.0) tem **654 imagens**
+1920x1080 tiradas de 21 trechos curtos de transmissões de jogos dos playoffs do Boston Celtics (contra New York Knicks e
+Orlando Magic), anotadas com caixas em 10 classes. A divisão do autor é feita **por trecho de vídeo**, então nenhum trecho
+aparece em mais de um conjunto (sem vazamento): **464 treino, 96 validação e 94 teste** (o teste tem 3 trechos).
 
 | Classe | Treino | Validação | Teste | Total | Área média da caixa (% da imagem) |
 |---|---:|---:|---:|---:|---:|
@@ -80,44 +83,54 @@ conjunto (sem vazamento): **464 treino, 96 validação e 94 teste** (o teste tem
 Pontos que orientam a análise:
 
 - **Objetos muito pequenos:** o número da camisa ocupa em média 0,03% da imagem (~25 px de altura) e a bola 0,05%.
-- **Classes de ação raras:** as ações têm de 33 a 121 exemplos, contra 6105 de `player`. A classe `player-layup-dunk` não tem
-  nenhum exemplo na validação nem no teste, então **não pode ser avaliada**.
-- **Pouca diversidade:** são só 21 cenas, e quadros do mesmo trecho são muito parecidos. Validação e teste têm 3 trechos cada,
-  o que deixa as métricas instáveis (ver seção 3.7).
-- **O dataset marca onde está o número, mas não qual é o número.** Para medir a leitura, anotamos manualmente uma amostra
-  (seção 2.6).
+- **Classes de ação raras:** de 33 a 121 exemplos, contra 6105 de `player`. A classe `player-layup-dunk` não tem nenhum
+  exemplo na validação nem no teste e **não pode ser avaliada**.
+- **Pouca diversidade:** 21 cenas de um único time mandante, com quadros muito parecidos dentro de cada trecho.
+- **Quadros amostrados:** cada trecho cobre no máximo ~9 s de jogo, com no máximo ~5 s de quadros consecutivos; o dataset
+  não contém vídeo contínuo.
+- **O dataset marca onde está o número, mas não qual é o número.** Para medir a leitura foi preciso anotar uma amostra
+  à mão (seção 2.6).
+
+**Generalização.** Para testar o sistema em vídeo contínuo e em jogos inéditos foi usado o **SportsMOT** (Cui et al.,
+ICCV 2023; CC BY-NC 4.0): clipes de transmissão em **720p a 25 quadros/s** com o gabarito das caixas dos **jogadores em
+quadra** (sem árbitros, bola, número ou ações). Foram usados 40 s de dois clipes do conjunto de validação:
+
+| Clipe | Jogo | Diferenças em relação ao treino |
+|---|---|---|
+| `v_5ekaksddqrc_c005` | Copa do Mundo de basquete feminino FIBA 2018, Austrália x EUA | outra liga, jogadoras, uniformes, 720p |
+| `v_00HRwkvvjtQ_c001` | NCAA 2014 (3ª rodada), Kentucky x Wichita State | basquete universitário, **árbitros de camisa listrada**, 720p |
 
 ### 2.2 Visão geral do pipeline
 
 ```mermaid
 flowchart LR
-    A["Quadro 1920x1080"] --> B["Detector YOLO26s<br/>640 px, 10 classes"]
+    A["Quadro de vídeo"] --> B["Detector YOLO26s<br/>640 px, 10 classes"]
     B --> C["Filtro de árbitros<br/>conf ≥ 0,45 e máx. 3"]
     C --> D["ByteTrack<br/>ID por jogador"]
     D --> E["Recorte do jogador<br/>em resolução cheia"]
     E --> F["Detector de número<br/>YOLO26n 320 px"]
     F --> G["EasyOCR<br/>só dígitos"]
-    G --> H["Votação do número<br/>por ID"]
-    D --> I["Suavização<br/>temporal da ação"]
+    G --> H["Votação por ID<br/>confirmado / provável"]
+    D --> I["Ações: suavização,<br/>posse estável, toco confirmado"]
     H --> J["Vídeo anotado"]
     I --> J
 ```
 
 O código do pipeline está em [`src/pipeline_basquete.py`](src/pipeline_basquete.py) e
-[`src/numero_cascata.py`](src/numero_cascata.py). Os experimentos estão nos notebooks da pasta [`notebooks/`](notebooks/).
+[`src/numero_cascata.py`](src/numero_cascata.py); os experimentos, nos notebooks de [`notebooks/`](notebooks/).
 
 ### 2.3 Detector principal: YOLO26 com *fine-tuning*
 
-Usamos a família **YOLO26** da Ultralytics, detector de um estágio que prevê caixas e classes em uma única passada pela
-rede. Partimos dos pesos pré-treinados no COCO (*transfer learning*) e ajustamos as 10 classes do dataset. Configuração
-comum a todos os treinos (escolhida para caber nos 4 GB de uma NVIDIA GTX 1650):
+Foi usada a família **YOLO26** da Ultralytics, detector de um estágio que prevê caixas e classes em uma única passada pela
+rede, partindo de pesos pré-treinados no COCO (*transfer learning*). Configuração comum a todos os treinos, escolhida para
+caber nos 4 GB de uma NVIDIA GTX 1650:
 
 | Parâmetro | Valor |
 |---|---|
 | Épocas | até 80, com parada antecipada (*patience* = 20) |
 | Batch | 8 (4 no modelo a 960 px) |
 | Otimizador e taxa de aprendizado | automáticos da Ultralytics (lr0 = 0,01) |
-| Aumento de dados | padrão da Ultralytics no treino (mosaico, espelhamento horizontal, variação de cor) |
+| Aumento de dados | padrão da Ultralytics (mosaico, espelhamento horizontal, variação de cor) |
 | Precisão mista (AMP) | ligada |
 | Semente | 42 (mesma em todos os experimentos) |
 
@@ -126,18 +139,16 @@ Foram comparadas três configurações: **`yolo26n` a 640 px** (baseline), **`yo
 
 ### 2.4 Número da camisa em duas etapas (cascata)
 
-O baseline não detectou nenhum número (seção 3.1). Na imagem reduzida para 640 px, um número de ~25 px fica com ~8 px.
-A solução foi dividir o problema:
+O baseline não detectou nenhum número (seção 3.1). A solução foi dividir o problema:
 
 1. o detector principal encontra a **pessoa** (jogador em qualquer ação ou árbitro);
 2. a pessoa é **recortada da imagem original em resolução cheia**, com 10% de margem;
-3. um **segundo detector** (`yolo26n`, 320 px, uma classe), treinado só em recortes de pessoas, encontra o número dentro do
-   recorte. No recorte o número ocupa ~10–15% da altura, um objeto de tamanho médio.
+3. um **segundo detector** (`yolo26n`, 320 px, uma classe), treinado só em recortes de pessoas, encontra o número dentro
+   do recorte, onde ele ocupa ~10–15% da altura.
 
-O dataset da segunda etapa foi **gerado automaticamente a partir dos rótulos existentes**, sem nenhuma anotação nova:
-para cada pessoa rotulada, o recorte recebe as caixas de número cujo centro está dentro dela. Recortes sem número (jogador
-de lado, por exemplo) entram como exemplos negativos, para o modelo não inventar números. A divisão treino/validação/teste
-original é mantida.
+O dataset da segunda etapa foi **gerado automaticamente a partir dos rótulos existentes**, sem anotação nova: cada pessoa
+rotulada vira um recorte com as caixas de número cujo centro está dentro dela; recortes sem número entram como exemplos
+negativos. A divisão treino/validação/teste original é mantida.
 
 | Conjunto | Recortes | Números | Recortes sem número |
 |---|---:|---:|---:|
@@ -147,58 +158,64 @@ original é mantida.
 
 ![Recortes de treino com a caixa do número](relatorio/figuras/03_recortes_treino_numero.png)
 
-### 2.5 Rastreamento e associação número → jogador
+### 2.5 Rastreamento
 
-O **ByteTrack** (integrado à Ultralytics) dá um ID a cada jogador e o mantém entre quadros, associando também as detecções
-de baixa confiança, o que ajuda quando o jogador fica parcialmente encoberto. Como o número é procurado **dentro do recorte
-de cada jogador rastreado**, a associação número → jogador é direta.
+O **ByteTrack** (integrado à Ultralytics) atribui um ID a cada pessoa e o mantém entre quadros. Como o número é procurado
+dentro do recorte de cada jogador rastreado, a associação número → jogador é direta. No vídeo contínuo, o rastreador
+espera até **75 quadros (3 s)** por um jogador encoberto antes de descartar o ID (o padrão é 30), e um ID novo que surge
+até 2 s depois, perto de onde um ID numerado sumiu, **herda o número**.
 
-### 2.6 Leitura do número: OCR com votação
+### 2.6 Leitura do número: OCR com votação em dois níveis
 
 O recorte do número é ampliado para 64 px de altura, convertido para tons de cinza e lido pelo **EasyOCR** (detector de
-texto CRAFT + reconhecedor CRNN), restrito aos dígitos 0–9. Leituras com mais de 2 dígitos são descartadas. Como uma única
-leitura é pouco confiável, cada jogador acumula leituras ao longo do vídeo, ponderadas pela confiança do OCR, e o número
-final é o mais votado com **pelo menos 2 leituras iguais**.
+texto CRAFT + reconhecedor CRNN), restrito aos dígitos 0–9; leituras com mais de 2 dígitos são descartadas. Como uma
+leitura isolada é pouco confiável, cada ID acumula leituras ao longo do vídeo, ponderadas pela confiança, e o número
+exibido sai de uma votação com dois níveis:
 
-Para medir o OCR isoladamente, sorteamos 150 caixas `number` reais e anotamos à mão o número de cada uma. Usamos caixas do
-gabarito (e não do detector) para medir só a leitura, sem misturar com erros de detecção. Como o OCR é pré-treinado e não
-aprende com o dataset, usar recortes do conjunto de treino não causa vazamento.
+- **confirmado** (`#31`): 2 leituras iguais com confiança do OCR ≥ 0,6;
+- **provável** (`#31?`): 2 leituras iguais com confiança entre 0,3 e 0,6, explicadas por uma legenda no vídeo.
 
-### 2.7 Filtro de falsos árbitros
+O número decidido fica **fixo no ID durante todo o vídeo**, e dois IDs visíveis ao mesmo tempo não recebem o mesmo número
+(prevalece o confirmado e, entre iguais, o de mais votos).
 
-O baseline marcava como `referee` pessoas de roupa escura em pé na lateral ou na arquibancada. Duas regras simples resolvem:
+Para medir o OCR isoladamente, foram sorteadas 150 caixas `number` reais e o número de cada uma foi anotado à mão. Foram
+usadas caixas do gabarito (e não do detector) para medir só a leitura; como o OCR é pré-treinado, usar recortes do
+conjunto de treino não causa vazamento.
 
-- **limiar de confiança próprio** para `referee`: 0,45 (o padrão das outras classes é 0,25);
-- **no máximo 3 árbitros por quadro**, o número de árbitros em um jogo da NBA (ficam os 3 mais confiantes).
+### 2.7 Regras de domínio
 
-### 2.8 Suavização temporal da ação
+- **Filtro de falsos árbitros:** limiar de confiança próprio para `referee` (0,45; o padrão das outras classes é 0,25) e
+  **no máximo 3 árbitros por quadro**, o número de árbitros em um jogo da NBA.
+- **Suavização das ações:** uma ação só é mostrada se aparecer em pelo menos 3 dos últimos 7 quadros daquele jogador, e
+  fica na tela por mais 12 quadros.
+- **Posse de bola estável:** um único jogador com a bola por vez. A posse não cai durante o drible (quando a classe some
+  por alguns quadros) e só passa para outro jogador quando ele aparece com a bola em pelo menos 3 dos últimos 8 quadros
+  **e** mais vezes que o dono atual (histerese).
+- **Toco confirmado:** o detector marca `player-shot-block` sempre que um defensor salta contra o arremessador. Como a
+  caixa não mostra o toque na bola, o toco só é mantido se **a bola aparecer perto das mãos do defensor** durante o lance
+  e **não houver cesta** nos 2 s seguintes.
 
-As classes de ação do detector "piscam" de um quadro para outro. Uma ação só é mostrada se aparecer em pelo menos 3 dos
-últimos 7 quadros daquele jogador, e fica na tela por mais 12 quadros depois da última detecção.
+### 2.8 Protocolo de avaliação
 
-### 2.9 Protocolo de avaliação
-
-- **Métricas de detecção:** precisão, recall, mAP50 e mAP50-95, gerais e por classe, calculadas pela Ultralytics. O mAP50-95
-  é a média do AP em limiares de IoU de 0,50 a 0,95 e é a métrica principal de comparação.
-- **Seleção de modelo** pela validação; **resultados reportados no teste**, que não foi usado para treinar nem para escolher
-  a época.
+- **Detecção:** precisão, recall, mAP50 e mAP50-95, gerais e por classe (Ultralytics). O mAP50-95 é a métrica principal.
+- **Seleção de modelo** pela validação; **resultados reportados no teste**, não usado para treinar nem escolher a época.
 - **Número, ponta a ponta:** um número do gabarito conta como encontrado se alguma caixa prevista o cobre com IoU ≥ 0,3.
 - **Árbitro:** uma detecção é verdadeira se cobre um árbitro do gabarito com IoU ≥ 0,5.
-- **Tempo de inferência:** milissegundos por imagem na GTX 1650, só a passada da rede.
+- **Generalização (SportsMOT):** caixas de jogador previstas comparadas com o gabarito quadro a quadro (IoU ≥ 0,5).
+- **Velocidade:** quadros por segundo processados na GTX 1650, pipeline completo.
 
 ---
 
 ## 3. Resultados
 
-### 3.1 Baseline (`yolo26n`, 640 px)
+### 3.1 Baseline (`yolo26n`, 640 px) e diagnóstico
 
 No teste, o baseline teve **mAP50 de 0,61 e mAP50-95 de 0,43** (precisão 0,60, recall 0,58). As classes grandes e bem
 representadas foram bem: `player` 0,75 e `referee` 0,78 de mAP50-95. Dois problemas ficaram claros:
 
-1. **Nenhum número foi detectado:** mAP = 0 e, na matriz de confusão, todos os 567 números do teste foram perdidos. Sem caixa de
-   número, o OCR nunca roda, e nenhum número aparecia no vídeo.
-2. **Falsos árbitros:** pessoas de roupa escura fora da quadra eram marcadas como `referee`, como no canto superior direito
-   da figura abaixo.
+1. **Nenhum número foi detectado:** mAP = 0 e, na matriz de confusão, todos os 567 números do teste foram perdidos. Sem
+   caixa de número, o OCR nunca roda, e nenhum número aparecia no vídeo.
+2. **Falsos árbitros:** pessoas de roupa escura fora da quadra eram marcadas como `referee`.
 
 ![Predições do baseline em uma imagem do teste](relatorio/figuras/01_baseline_exemplo_teste.jpg)
 
@@ -233,40 +250,35 @@ mAP50-95 por classe no teste:
 
 As duas variações melhoraram muito sobre o baseline (+0,15 a +0,18 de mAP50-95). O **`yolo26s` a 640 px** teve o melhor
 resultado geral e foi escolhido como **detector final**. O `yolo26n` a 960 px ficou próximo, foi melhor nos objetos
-pequenos (`ball`, `number`) e treinou em metade do tempo. As ações (posse, arremesso, toco) se beneficiaram mais da
-capacidade do modelo do que da resolução.
-
-A matriz de confusão do `yolo26s` mostra onde estão os erros que sobraram:
+pequenos (`ball`, `number`) e treinou em metade do tempo. As ações se beneficiaram mais da capacidade do modelo do que
+da resolução.
 
 ![Matriz de confusão normalizada do yolo26s no teste](relatorio/figuras/05_matriz_confusao_s640_teste.png)
 
-As **ações são confundidas com "jogador" comum**: 56% da posse de bola, 44% dos arremessos e 64% dos tocos foram previstos
-como `player`. A ação é uma distinção fina sobre a mesma pessoa, com pouquíssimos exemplos. Já `ball` é perdida como fundo
-em 20% dos casos.
+A matriz de confusão do `yolo26s` mostra que as **ações são confundidas com "jogador" comum**: 56% da posse de bola, 44%
+dos arremessos e 64% dos tocos foram previstos como `player`. A ação é uma distinção fina sobre a mesma pessoa, com
+pouquíssimos exemplos. Já a `ball` é perdida como fundo em 20% dos casos.
 
-### 3.3 Número da camisa: detecção em duas etapas
+### 3.3 Número da camisa
 
-Comparação ponta a ponta no teste (pessoas encontradas pelo detector principal, sem usar o gabarito no meio):
+**Detecção (duas etapas).** Comparação ponta a ponta no teste, com as pessoas encontradas pelo detector principal:
 
 | Versão | Números encontrados | Recall | Precisão |
 |---|---:|---:|---:|
 | v1: classe `number` do detector baseline (imagem inteira a 640 px) | 0 / 567 | 0,00 | – |
 | **v2: duas etapas (recorte da pessoa em resolução cheia)** | **528 / 567** | **0,93** | **0,91** |
 
-Avaliado só nos recortes de teste, o detector da segunda etapa teve precisão 0,91, recall 0,96, mAP50 0,98 e mAP50-95 0,70,
-com 2,3 ms por recorte.
+Nos recortes de teste, o detector da segunda etapa teve precisão 0,91, recall 0,96, mAP50 0,98 e mAP50-95 0,70, com
+2,3 ms por recorte.
 
 ![Números encontrados pela cascata (verde) em uma imagem do teste](relatorio/figuras/06_cascata_numero_exemplo.png)
 
-Observação importante: os modelos maiores da seção 3.2 também aprenderam a classe `number` (mAP50 de 0,91 no `yolo26s` e
-0,93 no `yolo26n` a 960 px). Ou seja, a falha do baseline não vinha só do tamanho do número em pixels, mas da combinação de
-modelo pequeno com resolução baixa. A cascata continua vantajosa: com um detector leve (`yolo26n`, 5 MB) ela encontra os
-números com recall de 0,93 sem exigir um detector principal maior, e o recorte em resolução cheia também entrega ao OCR uma
-imagem melhor do número.
+Os modelos maiores da seção 3.2 também aprenderam a classe `number` (mAP50 de 0,91 no `yolo26s` e 0,93 no `yolo26n` a
+960 px). A falha do baseline vinha, portanto, da combinação de modelo pequeno com resolução baixa, e não só do tamanho do
+número em pixels. A cascata continua vantajosa: com um detector leve (5 MB) encontra 93% dos números e entrega ao OCR o
+recorte em resolução cheia.
 
-### 3.4 Leitura do número (OCR)
-
-Dos 150 recortes sorteados, 136 foram anotados (mediana de 35 px de altura).
+**Leitura (OCR).** Dos 150 recortes sorteados, 136 foram anotados (mediana de 35 px de altura):
 
 | Medida | Resultado |
 |---|---:|
@@ -276,90 +288,144 @@ Dos 150 recortes sorteados, 136 foram anotados (mediana de 35 px de altura).
 | Acurácia quando o OCR lê algo | **83,8%** (62/74) |
 | Acurácia em números de 1 dígito / 2 dígitos | 49,4% (89) / 39,1% (46) |
 
-O OCR raramente **inventa** um número errado. O problema principal é **não ler nada** em recortes borrados, inclinados ou
-parcialmente encobertos. Entre as leituras erradas, o caso típico é ler só um dos dois dígitos (23 → 3, 42 → 6).
+O OCR raramente inventa um número; o problema principal é **não ler nada** em recortes borrados, inclinados ou
+encobertos. O erro típico é ler só um dos dois dígitos (23 → 3, 42 → 6). Por isso a votação ao longo do vídeo é essencial.
 
 ![Exemplos de erros do OCR](relatorio/figuras/08_ocr_erros.png)
 
-Por isso a **votação ao longo do vídeo** é essencial: o mesmo jogador aparece em muitos quadros, e basta que algumas leituras
-boas concordem para o número ser aceito.
-
-### 3.5 Filtro de árbitros
+### 3.4 Filtro de árbitros
 
 | Versão | Árbitros verdadeiros | Falsos árbitros |
 |---|---:|---:|
 | Antes (confiança ≥ 0,25) | 266 de 280 | 18 |
 | **Depois (confiança ≥ 0,45 e máx. 3 por quadro)** | **262 de 280** | **0** |
 
-Os árbitros reais têm confiança alta e os falsos ficam concentrados em valores baixos, então o limiar os separa bem:
-
 ![Confiança das detecções de árbitro](relatorio/figuras/07_hist_conf_arbitro.png)
 
-### 3.6 Vídeo final
+### 3.5 Vídeo dos trechos de teste
 
-<!-- ATUALIZAR esta seção depois de rodar o notebook 08 com o yolo26s (tabela e figura) -->
+O vídeo [`video_final.mp4`](videos/saida/video_final.mp4) junta os três trechos do conjunto de teste (69 quadros,
+exibidos a 5 quadros/s), processados com o detector final (`yolo26s`):
 
-O vídeo de demonstração ([`videos/saida/video_final.mp4`](videos/saida/video_final.mp4)) junta os três trechos do conjunto
-de teste (69 quadros, exibidos a 5 quadros por segundo, em câmera lenta). Cada caixa mostra a classe e a confiança, e cada
-jogador mostra o número votado e a ação confirmada.
-
-| Trecho | Quadros | Jogadores rastreados | Com número | Números lidos | Ações confirmadas |
+| Trecho | Quadros | IDs rastreados | Com número | Números lidos | Ações confirmadas |
 |---|---:|---:|---:|---|---:|
-| Celtics x Knicks, jogo 4, Q1 | 30 | 9 | 8 | 3, 8, 9, 25, 32 | 0 |
-| Celtics x Knicks, jogo 1, Q1 | 25 | 8 | 5 | 3, 7, 8, 9 | 2 |
-| Celtics x Magic, jogo 4, Q1 | 14 | 9 | 9 | 0, 5, 7, 8, 9, 10, 22, 31, 42 | 1 |
+| Celtics x Knicks, jogo 4, Q1 | 30 | 8 | 7 | 3, 4, 8, 9, 32 | 1 |
+| Celtics x Knicks, jogo 1, Q1 | 25 | 8 | 6 | 1, 3, 7, 8, 9 | 2 |
+| Celtics x Magic, jogo 4, Q1 | 14 | 9 | 7 | 0, 5, 7, 8, 10, 34, 42 | 0 |
 
-![Quadro do vídeo final](relatorio/figuras/09_video_final_trecho3.png)
+![Quadro do vídeo dos trechos de teste](relatorio/figuras/09_video_final_trecho3.png)
 
-Na conferência visual, a maioria dos números corresponde aos jogadores reais da série (por exemplo, 42, 7, 5 e 8 no trecho
-acima, com um toco do #8 marcado em vermelho). Os erros observados vêm de **troca de ID no rastreamento** (um jogador herda
-o número de outro depois de se cruzarem) e de **leitura parcial** de números de dois dígitos.
+Na conferência visual, os números correspondem aos jogadores reais da série (por exemplo, 42, 34, 10, 8, 7 e 5 no quadro
+acima). Com o baseline, o #4 do primeiro trecho era exibido como #32; com o `yolo26s` o #4 passou a aparecer.
 
-### 3.7 Análise crítica
+### 3.6 Vídeo contínuo e generalização para jogos inéditos
+
+Com o SportsMOT foram processados **40 s contínuos (1.000 quadros, 25 quadros/s, em tempo real)** de cada jogo. O vídeo
+entregue é o da NCAA, com todas as regras das seções 2.5 a 2.7.
+
+**Detecção de jogadores contra o gabarito do SportsMOT** (IoU ≥ 0,5):
+
+| Jogo | Jogadores no gabarito | Precisão | Recall | Velocidade do pipeline |
+|---|---:|---:|---:|---:|
+| FIBA feminino 2018, Austrália x EUA | 9.383 | **0,958** | **0,927** | 14,3 quadros/s |
+| NCAA 2014, Kentucky x Wichita State | 9.656 | **0,942** | **0,946** | 14,7 quadros/s |
+
+A detecção de jogadores **generalizou bem** para outra liga, outro gênero, outros uniformes e 720p. O pipeline completo
+processa cerca de 15 quadros/s na GTX 1650, ~0,6 vez o tempo real.
+
+![Vídeo contínuo da NCAA](relatorio/figuras/10_video_continuo_ncaa.jpg)
+
+**Identidade e ações no vídeo da NCAA:**
+
+- **Número:** 27 IDs receberam número (25 confirmados e 2 prováveis). Os números confirmados conferidos visualmente
+  correspondem às camisas (#3, #20, #30, #31, #32, entre outros).
+- **Árbitros de camisa listrada:** na maior parte dos quadros foram detectados como `referee` (confiança de 0,55 a 0,93),
+  mas houve quadros em que o árbitro ficou sem caixa ou foi marcado como jogador.
+- **Posse de bola:** a regra de histerese reduziu as trocas de posse registradas de 43 para 32 nos mesmos 40 s.
+- **Toco:** com a confirmação pela bola, 1 toco foi mantido e 2 foram descartados (sem a bola perto das mãos ou com
+  cesta logo depois). No vídeo da FIBA, processado antes dessa regra, foram marcados 6 tocos em 40 s, a maioria apenas
+  defensoras saltando.
+- **IDs:** o rastreador criou **49 IDs para cerca de 13 pessoas**. Parte vem de oclusões e parte de **duas caixas na mesma
+  pessoa** (uma `player` e outra `player-in-possession`), que viram dois IDs. Nesses casos a posse ainda alterna entre as
+  duas caixas.
+
+![Generalização no jogo da FIBA (Austrália x EUA)](relatorio/figuras/11_generalizacao_fiba.jpg)
+
+### 3.7 Dificuldades encontradas na construção
+
+- **Ambiente.** O projeto foi desenvolvido no Windows, numa pasta do OneDrive com acento no caminho ("Visão
+  Computacional"). `cv2.imread` e `cv2.VideoWriter` falham nesses caminhos, o que exigiu leitura por bytes
+  (`np.fromfile` + `cv2.imdecode`) e gravação de vídeo em pasta temporária. A GPU de 4 GB limitou o tamanho dos modelos e
+  do batch, e o treino do `yolo26s` levou 104 minutos.
+- **Número invisível para o detector.** A primeira versão não encontrava nenhum número, e o OCR nunca era acionado. Foi
+  preciso diagnosticar pela matriz de confusão e criar a cascata em duas etapas. A primeira hipótese (o número tem poucos
+  pixels) era só parte da explicação, como mostraram os experimentos.
+- **Gabarito do número inexistente.** O dataset não informa qual é o número, então a acurácia da leitura só pôde ser
+  medida depois de anotar 150 recortes manualmente.
+- **Falta de vídeo contínuo.** O dataset tem só quadros amostrados. Foi necessário buscar um dataset acadêmico com vídeo
+  contínuo e licença compatível (SportsMOT, 6,6 GB). O arquivo, empacotado em macOS, trazia arquivos ocultos `._*` que
+  dobravam a contagem de quadros e quebravam a leitura das imagens.
+- **Identidade instável no vídeo.** As primeiras versões mostravam números pulando entre jogadores, posse de bola
+  "piscando" a cada drible e tocos em todo salto defensivo. Cada problema exigiu uma regra específica (número fixo por ID
+  com votação em dois níveis, posse com histerese, toco confirmado pela bola), ajustada em várias rodadas.
+- **Mudança de domínio.** Nos jogos do SportsMOT apareceram situações que não existem no treino: árbitros de camisa
+  listrada, jogadoras, resolução 720p.
+
+### 3.8 Análise crítica
 
 **O que funcionou**
 
 - *Fine-tuning* com poucos dados funciona bem para as classes grandes e frequentes: `player`, `referee` e `rim` passam de
-  0,7 de mAP50-95 com o `yolo26s`.
-- A **análise de erro do baseline** apontou exatamente onde agir. As duas correções (cascata e filtro de árbitros) são
-  simples, não exigiram anotação nova e tiveram efeito grande: o recall de número foi de 0 para 0,93 e os falsos árbitros de
-  18 para 0.
-- A **votação temporal** transforma um OCR fraco por quadro (46%) em uma identificação utilizável no vídeo.
+  0,7 de mAP50-95 com o `yolo26s`, e a detecção de jogadores manteve precisão e recall entre 0,93 e 0,96 em jogos inéditos.
+- A **análise de erro do baseline** apontou onde agir. As correções (cascata, filtro de árbitros) são simples, não
+  exigiram anotação nova e tiveram efeito grande: o recall de número foi de 0 para 0,93 e os falsos árbitros de 18 para 0.
+- A **votação temporal** transforma um OCR fraco por quadro (46%) em uma identificação utilizável no vídeo, e o marcador
+  `#N?` deixa explícito quando o sistema não tem certeza.
 
 **Limitações**
 
-- **Pouca diversidade de dados:** 21 trechos de um único time mandante. É provável que o desempenho caia em outras arenas,
-  uniformes e ângulos de câmera.
-- **Teste pequeno:** só 3 trechos de vídeo. Diferenças pequenas de mAP entre modelos (por exemplo, os 0,02 entre `s_640` e
-  `n_960`) estão dentro do ruído esperado. Classes de ação têm de 8 a 18 instâncias no teste, então o mAP delas é instável.
-- **Ações:** além de raras, são confundidas com `player` comum. `player-layup-dunk` não pôde ser avaliada (0 exemplos em
-  validação e teste).
-- **Limiar do árbitro escolhido olhando o teste.** O correto seria escolhê-lo na validação. O resultado da seção 3.5 é,
+- **Pouca diversidade de dados de treino:** 21 trechos de um único time mandante. A falha com árbitros de camisa listrada
+  na NCAA mostra o limite: o modelo só conhece o uniforme cinza dos árbitros da NBA.
+- **Teste pequeno:** só 3 trechos de vídeo. Diferenças pequenas de mAP (como os 0,02 entre `s_640` e `n_960`) estão dentro
+  do ruído esperado, e as classes de ação têm de 8 a 18 instâncias no teste.
+- **Ações:** raras e confundidas com `player`; `player-layup-dunk` não pôde ser avaliada.
+- **Identidade ao longo do tempo:** muitos IDs por jogador (oclusões e caixas duplicadas na mesma pessoa) e números
+  iguais nos dois times disputando o mesmo número.
+- **Regras sem gabarito:** a posse estável e a confirmação do toco foram avaliadas apenas visualmente e por contagem de
+  eventos; não há gabarito de posse ou de toque na bola. A confirmação do toco depende da detecção da bola, que é a classe
+  mais difícil (mAP50-95 de 0,46), então tocos verdadeiros também podem ser descartados.
+- **Limiar do árbitro escolhido olhando o teste.** O correto seria escolhê-lo na validação; o resultado da seção 3.4 é,
   portanto, otimista.
-- **OCR genérico:** o EasyOCR não foi treinado para números de camisa. Metade dos recortes não é lida, e alguns são
-  ilegíveis até para uma pessoa.
-- **Avaliação do número ponta a ponta:** a comparação v1 × v2 da seção 3.3 usou o detector baseline para encontrar as
-  pessoas.
-- **Vídeo da demonstração:** foi montado com os quadros amostrados do dataset (~10 por segundo no jogo real), não com o
-  vídeo original da transmissão, e o rastreamento sofre com os saltos entre quadros. Não há gabarito de identidade, então a
-  correção dos números no vídeo foi conferida apenas visualmente.
+- **Vídeo dos trechos de teste** montado com quadros amostrados (~10 por segundo no jogo real), e não com o vídeo original.
 
-### 3.8 Conclusões
+### 3.9 Conclusões
 
-Com 654 imagens e uma GPU de 4 GB, foi possível construir um pipeline que detecta jogadores, árbitros, bola e aro com boa
-qualidade (mAP50-95 de 0,60 no teste com o YOLO26s), identifica o número da camisa e mostra a jogada anotada em vídeo. O
-principal aprendizado foi que **objetos muito pequenos exigem tratamento específico**: com o modelo leve, a detecção em duas
-etapas sobre o recorte em resolução cheia resolveu um problema que o detector sozinho não resolvia. Regras simples de
-domínio (no máximo 3 árbitros) também eliminaram uma classe inteira de erros.
+Com 654 imagens e uma GPU de 4 GB foi possível construir um pipeline que detecta jogadores, árbitros, bola e aro
+(mAP50-95 de 0,60 no teste com o YOLO26s), generaliza a detecção de jogadores para jogos inéditos (precisão e recall de
+0,93 a 0,96), identifica o número da camisa e mostra a jogada anotada em vídeo contínuo a ~15 quadros/s. O principal
+aprendizado foi que **objetos muito pequenos exigem tratamento específico**: com o modelo leve, a detecção em duas etapas
+sobre o recorte em resolução cheia resolveu um problema que o detector sozinho não resolvia. Regras simples de domínio
+(no máximo 3 árbitros, um dono da bola por vez) também eliminaram classes inteiras de erros. O gargalo que permanece é a
+**identidade ao longo do tempo**, e não a detecção.
 
-**Trabalhos futuros**
+### 3.10 Pontos de melhoria
 
-- Treinar um **classificador de números** próprio (0–99) nos recortes, no lugar do OCR genérico. O tutorial da Roboflow que
-  usa o mesmo tipo de dados relata 93% de acurácia com uma ResNet ajustada.
-- **Agrupar os jogadores por time** pela cor do uniforme, para desambiguar números iguais nos dois times (por exemplo, dois
-  #8 no mesmo trecho).
-- Usar **mais dados de ação**, ou um modelo temporal que olhe vários quadros para classificar a ação.
-- Rodar sobre o vídeo original da transmissão, com taxa de quadros completa, para melhorar o rastreamento.
+Em ordem de prioridade:
+
+1. **Uma caixa por pessoa.** Ativar o NMS agnóstico à classe (já implementado no pipeline como `nms_agnostico`, mas não
+   usado no vídeo entregue) para que a mesma pessoa não tenha uma caixa `player` e outra `player-in-possession`. Isso reduz
+   os IDs duplicados e o revezamento da posse.
+2. **Separar os times pela cor do uniforme** (agrupamento das cores do tronco dos jogadores), para que dois jogadores com
+   o mesmo número em times diferentes não disputem o número.
+3. **Reidentificação de jogadores** por aparência (cor, número, posição), para unir IDs fragmentados por oclusão.
+4. **Classificador próprio de números** (0–99), treinado nos recortes da cascata no lugar do OCR genérico; o tutorial da
+   Roboflow com dados do mesmo tipo relata 93% de acurácia com uma ResNet ajustada.
+5. **Mais dados anotados de outros domínios** (NCAA, FIBA, árbitros de camisa listrada) e de ações, ou um modelo temporal
+   que use vários quadros para classificar a ação.
+6. **Avaliação quantitativa do rastreamento** com as identidades do gabarito do SportsMOT (métricas como IDF1 e HOTA) e
+   escolha de todos os limiares na validação.
+7. **Desempenho:** o pipeline roda a ~0,6 vez o tempo real; exportar o modelo (ONNX/TensorRT) ou usar uma GPU maior
+   (como a do NPAD/UFRN) permitiria tempo real.
 
 ---
 
@@ -369,29 +435,36 @@ domínio (no máximo 3 árbitros) também eliminaram uma classe inteira de erros
 ├── README.md                  este texto (trabalho escrito)
 ├── requirements.txt
 ├── src/
-│   ├── pipeline_basquete.py   pipeline de vídeo (detecção, filtro, rastreamento, OCR, votação, desenho)
+│   ├── pipeline_basquete.py   pipeline de vídeo (detecção, filtros, rastreamento, OCR, votação, ações, desenho)
 │   └── numero_cascata.py      dataset e inferência do detector de número em duas etapas
 ├── notebooks/
-│   ├── 01_treino_yolo_basketball.ipynb   exploração do dataset e treino do baseline
-│   ├── 03_avaliar_baseline.ipynb         avaliação por classe em validação e teste
-│   ├── 04_experimentos.ipynb             yolo26s 640 e yolo26n 960
-│   ├── 06_avaliar_ocr.ipynb              anotação manual e acurácia do OCR
+│   ├── 01_treino_yolo_basketball.ipynb      exploração do dataset e treino do baseline
+│   ├── 03_avaliar_baseline.ipynb            avaliação por classe em validação e teste
+│   ├── 04_experimentos.ipynb                yolo26s 640 e yolo26n 960
+│   ├── 06_avaliar_ocr.ipynb                 anotação manual e acurácia do OCR
 │   ├── 07_correcoes_numero_e_arbitro.ipynb  cascata do número e filtro de árbitros
-│   └── 08_video_final.ipynb              vídeo de demonstração
+│   ├── 08_video_final.ipynb                 vídeo com os trechos do teste
+│   └── 09_video_continuo.ipynb              vídeo contínuo (SportsMOT) e teste de generalização
 ├── modelos/                   pesos finais (detector yolo26s e detector de número)
 ├── ocr/                       gabarito manual e resultado do OCR
 ├── relatorio/figuras/         figuras usadas neste texto
-├── videos/saida/video_final.mp4
+├── videos/saida/              vídeos de demonstração e resumos em CSV
 ├── docs/                      plano, verificação do dataset, ambiente Windows, guia dos notebooks
 └── tests/test_logic.py        testes da lógica do pipeline
 ```
 
-O dataset (`data/`), os recortes gerados (`data_numeros/`) e as pastas de treino (`runs/`) não vão para o repositório por
-causa do tamanho. O dataset pode ser baixado no link do Roboflow, e os demais são recriados pelos notebooks.
+O dataset (`data/`), os recortes gerados (`data_numeros/`), os clipes do SportsMOT e as pastas de treino (`runs/`) não
+vão para o repositório por causa do tamanho; o dataset pode ser baixado no Roboflow e os demais são recriados pelos
+notebooks.
 
-## 5. Como reproduzir
+## 5. Ambiente
 
-1. **Ambiente** (Python com `venv`; detalhes para Windows e GPU em [`docs/04_ambiente_windows.md`](docs/04_ambiente_windows.md)):
+Notebook com NVIDIA GeForce GTX 1650 (4 GB), Windows, Python 3.14, Ultralytics 8.4, PyTorch com CUDA 12.6, EasyOCR,
+ambiente virtual `venv` do Python.
+
+## 6. Como reproduzir
+
+1. **Ambiente** (detalhes para Windows e GPU em [`docs/04_ambiente_windows.md`](docs/04_ambiente_windows.md)):
    ```powershell
    python -m venv C:\venvs\bball
    C:\venvs\bball\Scripts\Activate.ps1
@@ -399,26 +472,27 @@ causa do tamanho. O dataset pode ser baixado no link do Roboflow, e os demais s�
    pip install -r requirements.txt
    ```
 2. **Dataset:** baixar o [basketball-player-detection-3](https://universe.roboflow.com/roboflow-jvuqo/basketball-player-detection-3-ycjdo)
-   no formato YOLO e extrair em `data/` (pastas `train/`, `valid/`, `test/` e `data.yaml`).
-3. **Notebooks**, nesta ordem (abrir pela pasta `notebooks/`): 01 → 03 → 04 → 07 → 06 → 08.
-   O guia completo está em [`docs/05_como_rodar_os_notebooks.md`](docs/05_como_rodar_os_notebooks.md).
+   no formato YOLO e extrair em `data/`. Para o notebook 09, baixar o `dataset/val.tar` do
+   [SportsMOT](https://huggingface.co/datasets/MCG-NJU/SportsMOT) (6,59 GB) para a pasta `Downloads`.
+3. **Notebooks**, nesta ordem (abrir pela pasta `notebooks/`): 01 → 03 → 04 → 07 → 06 → 08 → 09. O guia completo está em
+   [`docs/05_como_rodar_os_notebooks.md`](docs/05_como_rodar_os_notebooks.md).
 4. **Só a demonstração**, com os pesos já treinados:
    ```powershell
-   python src/pipeline_basquete.py --weights modelos/detector_yolo26s_640.pt --pesos-numero modelos/numero_yolo26n_320.pt --video videos/entrada/jogada.mp4 --out videos/saida/jogada_anotada.mp4
+   python src/pipeline_basquete.py --weights modelos/detector_yolo26s_640.pt --pesos-numero modelos/numero_yolo26n_320.pt --video <clipe>.mp4 --out videos/saida/demo.mp4
    ```
 
-Hardware usado: notebook com NVIDIA GeForce GTX 1650 (4 GB), Windows, Python 3.14, Ultralytics 8.4.
-
-## 6. Referências
+## 7. Referências
 
 1. Roboflow. *basketball-player-detection-3* (dataset). Roboflow Universe, licença CC BY 4.0.
    https://universe.roboflow.com/roboflow-jvuqo/basketball-player-detection-3-ycjdo
-2. Ultralytics. *Ultralytics YOLO26* (documentação e código). https://docs.ultralytics.com
-3. Zhang, Y. et al. *ByteTrack: Multi-Object Tracking by Associating Every Detection Box*. ECCV, 2022.
-4. JaidedAI. *EasyOCR*. https://github.com/JaidedAI/EasyOCR
-5. Baek, Y. et al. *Character Region Awareness for Text Detection (CRAFT)*. CVPR, 2019.
-6. Shi, B.; Bai, X.; Yao, C. *An End-to-End Trainable Neural Network for Image-Based Sequence Recognition and Its
+2. Cui, Y.; Zeng, C.; Zhao, X.; Yang, Y.; Wu, G.; Wang, L. *SportsMOT: A Large Multi-Object Tracking Dataset in Multiple
+   Sports Scenes*. ICCV, 2023. Dataset: https://huggingface.co/datasets/MCG-NJU/SportsMOT (CC BY-NC 4.0).
+3. Ultralytics. *Ultralytics YOLO26* (documentação e código). https://docs.ultralytics.com
+4. Zhang, Y. et al. *ByteTrack: Multi-Object Tracking by Associating Every Detection Box*. ECCV, 2022.
+5. JaidedAI. *EasyOCR*. https://github.com/JaidedAI/EasyOCR
+6. Baek, Y. et al. *Character Region Awareness for Text Detection (CRAFT)*. CVPR, 2019.
+7. Shi, B.; Bai, X.; Yao, C. *An End-to-End Trainable Neural Network for Image-Based Sequence Recognition and Its
    Application to Scene Text Recognition (CRNN)*. IEEE TPAMI, 2017.
-7. Roboflow Blog. *How to Detect, Track, and Identify Basketball Players with Computer Vision*.
+8. Roboflow Blog. *How to Detect, Track, and Identify Basketball Players with Computer Vision*.
    https://blog.roboflow.com/identify-basketball-players/
-8. Maia, H. *Curso de Visão Computacional*, Capítulo 5. https://heltonmaia.com/computervision/chapters/ch5/ch5.html
+9. Maia, H. *Curso de Visão Computacional*, Capítulo 5. https://heltonmaia.com/computervision/chapters/ch5/ch5.html

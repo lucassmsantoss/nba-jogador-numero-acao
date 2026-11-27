@@ -18,6 +18,7 @@ python -m jupyterlab
 | `07_correcoes_numero_e_arbitro.ipynb` | Gera os recortes de pessoas, treina o detector de número (2ª etapa) e mede o filtro de árbitros | ~70 min |
 | `06_avaliar_ocr.ipynb` | Recorta números, você anota à mão, e mede a acurácia do OCR | ~30 min de anotação |
 | `08_video_final.ipynb` | Monta o vídeo de demonstração com os 3 trechos do teste (detector final `yolo26s`) | ~5–10 min |
+| `09_video_continuo.ipynb` | Vídeo contínuo em tempo real (~40 s) com um clipe do SportsMOT e teste de generalização. Precisa do `val.tar` (6,59 GB) em `Downloads` | ~10–20 min |
 
 O `04` é o mais demorado. Deixe o notebook na tomada e pause a sincronização do OneDrive. Se o Jupyter fechar no
 meio, rode de novo: o que já terminou é pulado.
@@ -31,6 +32,8 @@ meio, rode de novo: o que já terminou é pulado.
 - **07** → `data_numeros/` (recortes), `runs/numero_n320/`, `runs/best_numero.pt`, `runs/comparacao_numero_v1_v2.csv`,
   `runs/comparacao_filtro_arbitro.csv`, `runs/hist_conf_arbitro.png`.
 - **06** → `ocr/recortes/*.png`, `ocr/gabarito.csv` (anotação manual) e `ocr/resultado_ocr.csv`.
+- **09** → `videos/saida/video_continuo.mp4`, `videos/saida/resumo_video_continuo.csv`, `videos/saida/generalizacao_sportsmot.csv`;
+  o clipe extraído fica em `Downloads/sportsmot_extraido/` (fora do OneDrive).
 - **08** → `videos/saida/video_final.mp4`, `videos/saida/resumo_video_final.csv` e os trechos em `videos/saida/segmentos/`.
 
 Cada notebook termina com uma seção "Anotações para o relatório".
