@@ -10,7 +10,9 @@ Etapas
 5. As classes de ação do detector são suavizadas no tempo para não piscar.
    Antes disso, um filtro remove falsos árbitros: limiar de confiança próprio para `referee` e no máximo
    3 árbitros por quadro (regra da NBA).
-6. O vídeo é redesenhado com caixa, "#número" e ação sobre cada jogador.
+6. O vídeo é redesenhado SEM caixas: cada pessoa ganha o contorno da silhueta (máscara de um YOLO-seg pré-treinado
+   no COCO) na cor do seu time, e uma seta acima da cabeça com a etiqueta "#número ação".
+   A cor do time sai de um agrupamento k-means (k=2) da cor da camisa de cada ID ao longo do vídeo.
 
 Uso no terminal:
     python src/pipeline_basquete.py --weights runs/baseline_n/weights/best.pt \
@@ -30,6 +32,7 @@ from collections import Counter, defaultdict, deque
 from pathlib import Path
 
 import cv2
+import numpy as np
 
 # --------------------------------------------------------------------------- classes
 PLAYER_LIKE = {
@@ -46,17 +49,20 @@ ACTION_LABELS = {
 }
 POSSESSION_CLASS = "player-in-possession"
 
-# cores em BGR
+# cores em BGR: paleta de tons claros (pastel), que se distinguem bem entre si sem contraste agressivo
 COLORS = {
-    "player": (80, 200, 80),
-    "action": (60, 60, 230),
-    "possession": (230, 200, 40),
-    "referee": (170, 170, 170),
-    "ball": (0, 215, 255),
-    "rim": (0, 140, 255),
-    "ball-in-basket": (255, 0, 200),
+    "player": (167, 214, 165),         # verde menta (jogador sem time definido)
+    "action": (154, 154, 239),         # vermelho claro: ponta da seta numa ação
+    "possession": (216, 147, 206),     # lilás: ponta da seta de quem está com a bola
+    "referee": (220, 216, 207),        # cinza azulado claro
+    "ball": (157, 245, 255),           # amarelo manteiga
+    "rim": (145, 171, 255),            # salmão claro
+    "ball-in-basket": (177, 143, 244), # rosa claro
     "number": (255, 255, 255),
 }
+PALETA_TIMES = [(249, 202, 144),       # time A (camisa mais clara): azul claro
+                (128, 204, 255)]       # time B: pêssego (complementar do azul)
+CONTORNO_ESCURO = (70, 70, 70)         # borda suave (cinza-escuro, não preto) em volta das cores claras
 
 
 # --------------------------------------------------------------------------- geometria
@@ -375,6 +381,176 @@ def _eventos(per_frame, fps, numeros):
     return eventos
 
 
+
+# --------------------------------------------------------------------------- silhueta e cor do time
+def _iou(a, b):
+    x1, y1, x2, y2 = max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    return inter / (_area(a) + _area(b) - inter + 1e-9)
+
+
+def _iou_mascara_caixa(mascara, area_mascara, caixa):
+    """IoU entre a máscara (bool HxW) e a caixa: mede se a silhueta preenche ESTA caixa e não a do vizinho."""
+    h, w = mascara.shape
+    x1, y1 = int(max(0, caixa[0])), int(max(0, caixa[1]))
+    x2, y2 = int(min(w, caixa[2])), int(min(h, caixa[3]))
+    if x2 <= x1 or y2 <= y1:
+        return 0.0
+    inter = float(mascara[y1:y2, x1:x2].sum())
+    return inter / (area_mascara + (x2 - x1) * (y2 - y1) - inter + 1e-9)
+
+
+def ligar_silhuetas(caixas, caixas_seg, iou_min=None, mascaras=None):
+    """Liga cada caixa do detector a uma silhueta (pessoa) do modelo de segmentação.
+
+    caixas / caixas_seg: listas de [x1, y1, x2, y2]. Com `mascaras` (bool HxW, uma por silhueta) a nota é o IoU
+    entre a máscara e a caixa, que separa melhor jogadores sobrepostos (as caixas deles se cruzam, as máscaras
+    não). Sem máscaras, usa o IoU entre caixas. Ligação gulosa pela maior nota, uma silhueta por caixa.
+    Retorna {indice_da_caixa: indice_da_silhueta}.
+    """
+    if iou_min is None:
+        iou_min = 0.25 if mascaras is not None else 0.4  # uma pessoa ocupa só ~50-60% da própria caixa
+    areas = [float(m.sum()) for m in mascaras] if mascaras is not None else None
+    pares = []
+    for i, c in enumerate(caixas):
+        for j, sb in enumerate(caixas_seg):
+            v = _iou(c, sb)
+            if v <= 0.1:
+                continue
+            if mascaras is not None:
+                v = _iou_mascara_caixa(mascaras[j], areas[j], c)
+            pares.append((v, i, j))
+    ligado, usadas = {}, set()
+    for v, i, j in sorted(pares, reverse=True):
+        if v < iou_min:
+            break
+        if i in ligado or j in usadas:
+            continue
+        ligado[i] = j
+        usadas.add(j)
+    return ligado
+
+
+def recortar_contornos(caixas, ligacoes, mascaras, folga=0.06, area_min=80):
+    """Contorno de cada pessoa sem invadir quem está na frente.
+
+    1. A máscara é cortada na caixa do detector (com `folga`), para não escorrer para o jogador ao lado.
+    2. Oclusão: quem tem o pé mais baixo na imagem está mais perto da câmera. Os jogadores são tratados da frente
+       para trás e cada um perde os pixels já usados pelos da frente.
+    3. Fica só a maior região de cada máscara (some com pedaços soltos).
+    Retorna {indice_da_caixa: contorno (N x 2, float32) em coordenadas da imagem}.
+    """
+    if not ligacoes:
+        return {}
+    H, W = mascaras[0].shape
+    ocupado = np.zeros((H, W), bool)
+    contornos = {}
+    for i in sorted(ligacoes, key=lambda i: -caixas[i][3]):  # pé mais baixo primeiro = mais à frente
+        x1, y1, x2, y2 = caixas[i]
+        fx, fy = (x2 - x1) * folga, (y2 - y1) * folga
+        x1, y1 = int(max(0, x1 - fx)), int(max(0, y1 - fy))
+        x2, y2 = int(min(W, x2 + fx)), int(min(H, y2 + fy))
+        if x2 <= x1 or y2 <= y1:
+            continue
+        m = mascaras[ligacoes[i]][y1:y2, x1:x2] & ~ocupado[y1:y2, x1:x2]
+        m8 = cv2.morphologyEx(m.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        cs, _ = cv2.findContours(m8, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        if not cs:
+            continue
+        c = max(cs, key=cv2.contourArea)
+        if cv2.contourArea(c) < area_min:
+            continue
+        regiao = np.zeros_like(m8)
+        cv2.drawContours(regiao, [c], -1, 1, -1)
+        ocupado[y1:y2, x1:x2] |= regiao.astype(bool)
+        c = cv2.approxPolyDP(c, 1.2, True)
+        contornos[i] = (c.reshape(-1, 2) + np.array([x1, y1])).astype(np.float32)
+    return contornos
+
+
+def cor_camisa(img, box, contorno=None, min_pixels=30):
+    """Cor mediana (Lab) da camisa: faixa do tronco da caixa, só com pixels da silhueta quando ela existe.
+
+    Usar a silhueta tira a quadra e o fundo da conta; a faixa do tronco (15% a 50% da altura, miolo da largura)
+    evita cabeça, braços e shorts. Retorna np.array([L, a, b]) ou None se houver poucos pixels.
+    """
+    h, w = img.shape[:2]
+    x1, y1, x2, y2 = box
+    bw, bh = x2 - x1, y2 - y1
+    rx1, rx2 = int(max(0, x1 + 0.2 * bw)), int(min(w, x2 - 0.2 * bw))
+    ry1, ry2 = int(max(0, y1 + 0.15 * bh)), int(min(h, y1 + 0.5 * bh))
+    if rx2 - rx1 < 3 or ry2 - ry1 < 3:
+        return None
+    roi = img[ry1:ry2, rx1:rx2]
+    if contorno is not None and len(contorno) >= 3:
+        mask = np.zeros(roi.shape[:2], np.uint8)
+        cv2.fillPoly(mask, [np.asarray(contorno, np.int32) - np.array([rx1, ry1], np.int32)], 255)
+        pix = roi[mask > 0]
+    else:
+        pix = roi.reshape(-1, 3)
+    if len(pix) < min_pixels:
+        return None
+    if len(pix) > 600:  # amostra fixa: rápido e determinístico
+        pix = pix[np.linspace(0, len(pix) - 1, 600).astype(int)]
+    lab = cv2.cvtColor(pix.reshape(-1, 1, 3).astype(np.uint8), cv2.COLOR_BGR2LAB).reshape(-1, 3).astype(np.float32)
+    # cor DOMINANTE (maior grupo de um k-means com 3 grupos): a mediana misturava camisa, número e pele
+    # (ex.: azul-marinho + laranja do Knicks virava rosa)
+    crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 1.0)
+    cv2.setRNGSeed(0)
+    _, rot, centros = cv2.kmeans(lab, 3, None, crit, 2, cv2.KMEANS_PP_CENTERS)
+    return centros[np.bincount(rot.ravel(), minlength=3).argmax()].astype(np.float32)
+
+
+def separar_times(cores_por_id, min_amostras=3):
+    """Agrupa os IDs em 2 times pela cor da camisa (k-means em Lab).
+
+    cores_por_id: {id: [cor Lab, ...]} (amostras de vários quadros).
+    Retorna ({id: 0 ou 1}, [cor BGR do time 0, cor BGR do time 1]). Com menos de 2 IDs, todos ficam no time 0.
+    """
+    medianas = {t: np.median(np.array(c), axis=0) for t, c in cores_por_id.items() if len(c) > 0}
+    base = [t for t, c in cores_por_id.items() if len(c) >= min_amostras] or list(medianas)
+    if len(base) < 2:
+        cor = medianas[base[0]] if base else np.array([128, 128, 128], np.float32)
+        return {t: 0 for t in medianas}, [_lab_para_bgr(cor)] * 2
+    dados = np.array([medianas[t] for t in base], np.float32)
+    crit = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 0.1)
+    _, _, centros = cv2.kmeans(dados, 2, None, crit, 10, cv2.KMEANS_PP_CENTERS)
+    # ordem estável: time 0 = camisa mais clara
+    if centros[0][0] < centros[1][0]:
+        centros = centros[::-1]
+    times = {t: int(np.argmin(((centros - m) ** 2).sum(axis=1))) for t, m in medianas.items()}
+    return times, [_lab_para_bgr(c) for c in centros]
+
+
+def _lab_para_bgr(lab):
+    px = np.clip(np.array(lab, np.float32), 0, 255).astype(np.uint8).reshape(1, 1, 3)
+    return tuple(int(v) for v in cv2.cvtColor(px, cv2.COLOR_LAB2BGR)[0, 0])
+
+
+class Silhuetas:
+    """Modelo de segmentação de pessoas (COCO, classe 0) usado só para o contorno e a cor da camisa."""
+
+    def __init__(self, pesos="yolo26s-seg.pt", imgsz=960, conf=0.25, device=None):
+        from ultralytics import YOLO
+
+        self.model, self.imgsz, self.conf, self.device = YOLO(str(pesos)), imgsz, conf, device
+
+    def __call__(self, img):
+        """Retorna (caixas, máscaras) das pessoas do quadro; máscaras bool na resolução cheia da imagem
+        (retina_masks=True: borda bem mais fiel que a máscara reduzida, importante com jogadores colados)."""
+        r = self.model.predict(img, classes=[0], imgsz=self.imgsz, conf=self.conf, device=self.device,
+                               verbose=False, retina_masks=True)[0]
+        if r.masks is None or r.boxes is None or len(r.boxes) == 0:
+            return [], []
+        caixas = r.boxes.xyxy.cpu().numpy().tolist()
+        mascaras = r.masks.data.cpu().numpy() > 0.5
+        h, w = img.shape[:2]
+        if mascaras.shape[1:] != (h, w):  # segurança: garante o tamanho do quadro
+            mascaras = np.stack([cv2.resize(m.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST) > 0
+                                 for m in mascaras])
+        return caixas, list(mascaras)
+
+
 # --------------------------------------------------------------------------- desenho
 # Nomes sem acento: o cv2.putText não desenha acentos.
 NOMES_PT = {
@@ -403,9 +579,7 @@ def _draw_label(img, text, x, y, color):
     y0 = max(tht + base + 4, int(y))
     x = int(max(0, min(x, img.shape[1] - tw - 6)))
     cv2.rectangle(img, (x, y0 - tht - base - 4), (x + tw + 6, y0), color, -1)
-    claro = 0.114 * color[0] + 0.587 * color[1] + 0.299 * color[2] > 140   # cor em BGR
-    cv2.putText(img, text, (x + 3, y0 - base - 2), font, fs,
-                (0, 0, 0) if claro else (255, 255, 255), th, cv2.LINE_AA)
+    cv2.putText(img, text, (x + 3, y0 - base - 2), font, fs, _texto_contraste(color), th, cv2.LINE_AA)
 
 
 def _numeros_do_quadro(records, voter, numero_unico):
@@ -432,62 +606,136 @@ def _numeros_do_quadro(records, voter, numero_unico):
     return numeros
 
 
-def _draw_legenda(frame):
-    """Legenda pequena no canto superior esquerdo explicando "#31" x "#31?"."""
+def _draw_legenda(frame, provavel=False, cores_time=None):
+    """Legenda no canto superior esquerdo: cor de cada time e, se houver, "#31" x "#31?"."""
     s = _escala(frame)
     font, fs, th = cv2.FONT_HERSHEY_SIMPLEX, 0.6 * s, max(1, int(round(1.5 * s)))
-    linhas = ["#31  = numero confirmado", "#31? = numero provavel (duvida)"]
-    alt = int(26 * s)
-    larg = max(cv2.getTextSize(t, font, fs, th)[0][0] for t in linhas) + int(16 * s)
+    linhas = []  # (texto, cor da amostra ou None)
+    if cores_time is not None:
+        linhas += [("Time A", cores_time[0]), ("Time B", cores_time[1]), ("arbitro", COLORS["referee"])]
+    if provavel:
+        linhas += [("#31  = numero confirmado", None), ("#31? = numero provavel (duvida)", None)]
+    if not linhas:
+        return
+    alt, amostra = int(26 * s), int(18 * s)
+    larg = max(cv2.getTextSize(t, font, fs, th)[0][0] for t, _ in linhas) + amostra + int(24 * s)
+    x0, y0 = int(8 * s), int(8 * s)
     sobre = frame.copy()
-    cv2.rectangle(sobre, (int(8 * s), int(8 * s)), (int(8 * s) + larg, int(8 * s) + alt * len(linhas) + int(8 * s)),
-                  (0, 0, 0), -1)
+    cv2.rectangle(sobre, (x0, y0), (x0 + larg, y0 + alt * len(linhas) + int(8 * s)), (0, 0, 0), -1)
     cv2.addWeighted(sobre, 0.55, frame, 0.45, 0, frame)
-    for k, t in enumerate(linhas):
-        cv2.putText(frame, t, (int(16 * s), int(8 * s) + alt * (k + 1)), font, fs, (255, 255, 255), th, cv2.LINE_AA)
+    for k, (t, cor) in enumerate(linhas):
+        yb = y0 + alt * (k + 1)
+        xt = x0 + int(8 * s)
+        if cor is not None:
+            cv2.circle(frame, (xt + amostra // 2, yb - amostra // 3), amostra // 2, cor, -1, cv2.LINE_AA)
+            cv2.circle(frame, (xt + amostra // 2, yb - amostra // 3), amostra // 2, (255, 255, 255), 1, cv2.LINE_AA)
+            xt += amostra + int(8 * s)
+        cv2.putText(frame, t, (xt, yb), font, fs, (255, 255, 255), th, cv2.LINE_AA)
 
 
-def _draw_frame(frame, records, voter, show_number_boxes=True, numero_unico=False, mostrar_conf_jogador=True,
-                numeros=None, certeza=None, legenda=False):
-    """Desenha todas as detecções (como os exemplos do notebook 01) + número do jogador e ação.
+def _texto_contraste(color):
+    return (45, 45, 45) if 0.114 * color[0] + 0.587 * color[1] + 0.299 * color[2] > 140 else (250, 250, 250)
 
-    Jogador: "#32 com a bola 0.94" (número votado + estado/ação + confiança); sem número: "jogador 0.88".
-    Com mostrar_conf_jogador=False a confiança some da etiqueta dos jogadores ("#32 com a bola").
-    Demais classes: "bola 0.75", "aro 0.69", "arbitro 0.88".
+
+def _draw_seta(img, text, cx, topo, cor_etiqueta, cor_seta):
+    """Seta apontando para baixo, para o topo da cabeça (cx, topo), com a etiqueta acima dela."""
+    s = _escala(img)
+    H, W = img.shape[:2]
+    font, fs, th = cv2.FONT_HERSHEY_SIMPLEX, 0.75 * s, max(1, int(round(2 * s)))
+    (tw, tht), base = cv2.getTextSize(text, font, fs, th)
+    pad, meia, alt_seta, folga = int(6 * s) + 2, int(11 * s) + 3, int(18 * s) + 4, int(4 * s) + 1
+    alt_et = tht + base + 2 * pad
+    # se não couber acima da cabeça (jogador no topo do quadro), a seta encosta no limite de cima
+    ponta_y = int(max(topo - folga, alt_et + alt_seta))
+    cx = int(min(max(cx, meia), W - meia))
+    tri = np.array([[cx, ponta_y], [cx - meia, ponta_y - alt_seta], [cx + meia, ponta_y - alt_seta]], np.int32)
+    cv2.fillPoly(img, [tri], cor_seta, cv2.LINE_AA)
+    cv2.polylines(img, [tri], True, CONTORNO_ESCURO, max(1, int(round(1.5 * s))), cv2.LINE_AA)
+    # etiqueta centrada acima da seta
+    ex2_y = ponta_y - alt_seta + 1
+    ex1 = int(min(max(cx - (tw + 2 * pad) // 2, 0), W - tw - 2 * pad))
+    ey1 = ex2_y - alt_et
+    cv2.rectangle(img, (ex1, ey1), (ex1 + tw + 2 * pad, ex2_y), cor_etiqueta, -1)
+    cv2.rectangle(img, (ex1, ey1), (ex1 + tw + 2 * pad, ex2_y), CONTORNO_ESCURO, max(1, int(round(1.5 * s))))
+    cv2.putText(img, text, (ex1 + pad, ex2_y - pad - base // 2), font, fs, _texto_contraste(cor_etiqueta), th,
+                cv2.LINE_AA)
+
+
+def _draw_contorno(img, rec, cor, espessura, preenchimento=0.0):
+    """Contorno da silhueta na cor do time (com borda cinza-escura suave por fora para destacar).
+    Sem silhueta no quadro, desenha uma elipse no pé do jogador (estilo transmissão de TV)."""
+    cont = rec.get("contorno")
+    if cont is not None and len(cont) >= 3:
+        pts = np.round(np.asarray(cont)).astype(np.int32).reshape(-1, 1, 2)
+        if preenchimento > 0:
+            sobre = img.copy()
+            cv2.fillPoly(sobre, [pts], cor, cv2.LINE_AA)
+            cv2.addWeighted(sobre, preenchimento, img, 1 - preenchimento, 0, img)
+        cv2.polylines(img, [pts], True, CONTORNO_ESCURO, espessura + 2, cv2.LINE_AA)
+        cv2.polylines(img, [pts], True, cor, espessura, cv2.LINE_AA)
+        return
+    x1, y1, x2, y2 = rec["box"]
+    centro = (int((x1 + x2) / 2), int(y2))
+    eixos = (max(4, int((x2 - x1) * 0.55)), max(2, int((x2 - x1) * 0.18)))
+    cv2.ellipse(img, centro, eixos, 0, -45, 235, CONTORNO_ESCURO, espessura + 2, cv2.LINE_AA)
+    cv2.ellipse(img, centro, eixos, 0, -45, 235, cor, espessura, cv2.LINE_AA)
+
+
+def _draw_frame(frame, records, voter, show_number_boxes=False, numero_unico=False, mostrar_conf_jogador=True,
+                numeros=None, certeza=None, legenda=False, times=None, cores_time=None, preenchimento=0.0):
+    """Desenha as detecções sem caixas.
+
+    Jogadores e árbitros: contorno da silhueta na cor do time (cinza para árbitro) e uma seta acima da cabeça com
+    a etiqueta de sempre: "#32 com a bola 0.94" (número votado + estado/ação + confiança); sem número:
+    "jogador 0.88". A ponta da seta fica lilás quando o jogador está com a bola e vermelho-clara numa ação.
+    Bola, aro e cesta: círculo/elipse com etiqueta pequena ("bola 0.75", "aro 0.69").
+    times: {id: 0 ou 1}; cores_time: [BGR do time 0, BGR do time 1]. Sem eles, usa a cor verde antiga.
     """
     s = _escala(frame)
     esp = max(2, int(round(3 * s)))
     if numeros is None:  # sem atribuição estável: decide quadro a quadro (versão antiga)
         numeros = _numeros_do_quadro(records, voter, numero_unico)
-    # objetos primeiro, jogadores por último (as etiquetas dos jogadores ficam por cima)
+    setas = []  # desenhadas no fim, por cima de todos os contornos
     for rec in sorted(records, key=lambda r: r["name"] in PLAYER_LIKE):
         x1, y1, x2, y2 = [int(round(v)) for v in rec["box"]]
         name, conf = rec["name"], rec.get("conf", 0.0)
         if name == "number":
-            if show_number_boxes:
+            if show_number_boxes:  # desligado por padrão (o número já aparece na etiqueta)
                 cv2.rectangle(frame, (x1, y1), (x2, y2), COLORS["number"], max(1, esp // 2))
             continue
+        cx = (x1 + x2) / 2
         if name in PLAYER_LIKE:
             action = rec.get("action")
             com_bola = rec.get("posse", name == POSSESSION_CLASS)  # "posse" existe quando a posse estável está ligada
-            if action:
-                color = COLORS["action"]
-            elif com_bola:
-                color = COLORS["possession"]
+            tid = rec.get("id")
+            if times is not None and cores_time is not None and tid in times:
+                cor_time = cores_time[times[tid]]
             else:
-                color = COLORS["player"]
-            num = numeros.get(rec.get("id"))
-            duvida = certeza is not None and num is not None and not certeza.get(rec.get("id"), True)
+                cor_time = COLORS["player"]
+            cor_seta = COLORS["action"] if action else (COLORS["possession"] if com_bola else cor_time)
+            num = numeros.get(tid)
+            duvida = certeza is not None and num is not None and not certeza.get(tid, True)
             partes = [f"#{num}?" if duvida else f"#{num}"] if num else []
             partes.append(action or ("com a bola" if com_bola else "jogador"))
             label = " ".join(partes) + (f" {conf:.2f}" if mostrar_conf_jogador else "")
-        else:
+            _draw_contorno(frame, rec, cor_time, esp, preenchimento)
+            setas.append((label, cx, y1, cor_time, cor_seta))
+        elif name == "referee":
+            _draw_contorno(frame, rec, COLORS["referee"], esp, preenchimento)
+            setas.append((f"{NOMES_PT[name]} {conf:.2f}", cx, y1, COLORS["referee"], COLORS["referee"]))
+        else:  # bola, aro, cesta: marcador redondo + etiqueta pequena
             color = COLORS.get(name, (200, 200, 200))
-            label = f"{NOMES_PT.get(name, name)} {conf:.2f}"
-        cv2.rectangle(frame, (x1, y1), (x2, y2), color, esp)
-        _draw_label(frame, label, x1, y1, color)
-    if legenda:
-        _draw_legenda(frame)
+            centro = (int(cx), int((y1 + y2) / 2))
+            if name == "rim":
+                eixos = (max(3, (x2 - x1) // 2), max(2, (y2 - y1) // 2))
+                cv2.ellipse(frame, centro, eixos, 0, 0, 360, color, esp, cv2.LINE_AA)
+            else:
+                cv2.circle(frame, centro, max(4, int(max(x2 - x1, y2 - y1) / 2) + 2), color, esp, cv2.LINE_AA)
+            _draw_label(frame, f"{NOMES_PT.get(name, name)} {conf:.2f}", x2 + 2, y1, color)
+    for label, cx, topo, cor_et, cor_seta in setas:
+        _draw_seta(frame, label, cx, topo, cor_et, cor_seta)
+    if legenda or cores_time is not None:
+        _draw_legenda(frame, provavel=legenda, cores_time=cores_time)
 
 
 # --------------------------------------------------------------------------- utilidades
@@ -550,12 +798,14 @@ def _reencode_h264(src, dst):
 def processar_video(weights, video_in, video_out, conf=0.25, imgsz=640, device=None,
                     tracker="bytetrack.yaml", usar_ocr=True, ocr_every=3, ocr_pad=0.15,
                     min_votes=2, action_window=7, action_min_hits=3, action_hold=12,
-                    max_frames=None, csv_out=None, mostrar_caixas_numero=True,
+                    max_frames=None, csv_out=None, mostrar_caixas_numero=False,
                     numero_unico=False, mostrar_conf_jogador=True,
                     ocr_conf_min=0.0, ocr_conf_provavel=None, herdar_numero_seg=0.0, track_buffer=None,
                     posse_estavel=False, confirmar_toco=False, nms_agnostico=False,
                     pesos_numero=None, numero_imgsz=320, numero_conf=0.25,
-                    limiares_classe=None, max_arbitros=3):
+                    limiares_classe=None, max_arbitros=3,
+                    silhueta=True, pesos_silhueta="yolo26s-seg.pt", imgsz_silhueta=960, identificar_times=True,
+                    preenchimento=0.0, paleta=None):
     """Roda o pipeline completo e salva o vídeo anotado em `video_out`.
 
     Retorna um dicionário-resumo (quadros, fps, número final por jogador, eventos de ação).
@@ -574,6 +824,14 @@ def processar_video(weights, video_in, video_out, conf=0.25, imgsz=640, device=N
     confirmar_toco: só mantém "toco" com a bola perto das mãos do defensor e sem cesta logo depois.
     nms_agnostico: uma caixa por pessoa. Sem isso o detector pode desenhar duas caixas na mesma pessoa ("player" e
                    "player-in-possession"), o rastreador cria dois IDs e a posse/número pulam entre eles.
+    silhueta: contorno da pessoa no lugar da caixa, vindo de um YOLO-seg pré-treinado no COCO (`pesos_silhueta`,
+              baixado automaticamente pelo ultralytics). Sem silhueta (ou se o modelo falhar), cada jogador ganha
+              uma elipse no pé. A seta com a etiqueta aparece nos dois casos.
+    identificar_times: agrupa os jogadores em 2 times pela cor da camisa (k-means) e pinta o contorno e a etiqueta
+                       com a cor do time.
+    preenchimento: opacidade (0 a 1) da cor do time pintada por dentro da silhueta; 0 = só o contorno.
+    paleta: [BGR do time A, BGR do time B]; padrão PALETA_TIMES (azul claro e pêssego). O time A é o de camisa
+            mais clara. imgsz_silhueta: resolução do modelo de silhueta (maior = contorno mais fiel, mais lento).
     """
     import torch
     from ultralytics import YOLO
@@ -596,6 +854,13 @@ def processar_video(weights, video_in, video_out, conf=0.25, imgsz=640, device=N
         from numero_cascata import DetectorNumero
         det_numero = DetectorNumero(pesos_numero, imgsz=numero_imgsz, conf=numero_conf, device=device)
     smoother = ActionSmoother(window=action_window, min_hits=action_min_hits, hold=action_hold)
+    seg = None
+    if silhueta:
+        try:
+            seg = Silhuetas(pesos_silhueta, imgsz=imgsz_silhueta, device=device)
+        except Exception as e:  # sem internet para baixar os pesos, por exemplo: segue com a elipse no pé
+            print(f"[aviso] modelo de silhueta indisponível ({e}); usando elipse no pé dos jogadores.")
+    cores_por_id = defaultdict(list)  # id -> cores Lab da camisa ao longo do vídeo
 
     # O OpenCV no Windows costuma falhar com caminhos com acento (ex.: "Visão Computacional").
     # Por isso trabalhamos numa pasta temporária ASCII e movemos o resultado no fim.
@@ -675,6 +940,21 @@ def processar_video(weights, video_in, video_out, conf=0.25, imgsz=640, device=N
                 dono = posse.update(i, cand)
                 for d in players:
                     d["posse"] = d["id"] is not None and d["id"] == dono
+            # silhueta (contorno) de jogadores e árbitros + amostra da cor da camisa para separar os times
+            pessoas = [d for d in dets if d["name"] in PLAYER_LIKE or d["name"] == "referee"]
+            if seg is not None and pessoas:
+                caixas_seg, mascaras = seg(result.orig_img)
+                if mascaras:
+                    caixas_p = [d["box"] for d in pessoas]
+                    ligacoes = ligar_silhuetas(caixas_p, caixas_seg, mascaras=mascaras)
+                    for k, cont in recortar_contornos(caixas_p, ligacoes, mascaras).items():
+                        pessoas[k]["contorno"] = cont
+            if identificar_times:
+                for d in players:
+                    if d["id"] is not None:
+                        c = cor_camisa(result.orig_img, d["box"], d.get("contorno"))
+                        if c is not None:
+                            cores_por_id[d["id"]].append(c)
             per_frame.append(dets)
             if i % 50 == 0:
                 print(f"[passada 1] quadro {i}/{total}")
@@ -690,6 +970,12 @@ def processar_video(weights, video_in, video_out, conf=0.25, imgsz=640, device=N
         finais = {tid: (None if numeros.get(tid) is None else numeros[tid] + ("" if certeza.get(tid, True) else "?"))
                   for tid in set(voter.tracks()) | set(numeros)}
         events = _eventos(per_frame, fps, finais)
+        times, cores_time = None, None
+        if identificar_times and cores_por_id:
+            times, _ = separar_times(cores_por_id)
+            cores_time = list(paleta or PALETA_TIMES)
+            print("Times (cor da camisa):", {f"time {'AB'[k]}": sum(1 for v in times.values() if v == k) for k in (0, 1)},
+                  "IDs | cores BGR:", cores_time)
 
         # ---------------- passada 2: desenhar
         raw_out = tmp / "saida_raw.mp4"
@@ -701,7 +987,8 @@ def processar_video(weights, video_in, video_out, conf=0.25, imgsz=640, device=N
                 break
             _draw_frame(frame, dets, voter, show_number_boxes=mostrar_caixas_numero,
                         numero_unico=numero_unico, mostrar_conf_jogador=mostrar_conf_jogador, numeros=numeros,
-                        certeza=certeza, legenda=ocr_conf_provavel is not None)
+                        certeza=certeza, legenda=ocr_conf_provavel is not None, times=times,
+                        cores_time=cores_time, preenchimento=preenchimento)
             writer.write(frame)
             if i % 50 == 0:
                 print(f"[passada 2] quadro {i}/{len(per_frame)}")
@@ -726,7 +1013,7 @@ def processar_video(weights, video_in, video_out, conf=0.25, imgsz=640, device=N
                 w.writerow({k: ev.get(k) for k in w.fieldnames})
 
     return {"quadros": len(per_frame), "fps": fps, "numeros_finais": finais, "eventos": events,
-            "video": str(video_out)}
+            "video": str(video_out), "times": times, "cores_time": cores_time}
 
 
 def _main():
@@ -742,11 +1029,17 @@ def _main():
     ap.add_argument("--pesos-numero", default=None, help="pesos do detector de número em 2 etapas")
     ap.add_argument("--conf-arbitro", type=float, default=LIMIARES_PADRAO["referee"])
     ap.add_argument("--max-arbitros", type=int, default=3)
+    ap.add_argument("--sem-silhueta", action="store_true", help="elipse no pé em vez do contorno da silhueta")
+    ap.add_argument("--pesos-silhueta", default="yolo26s-seg.pt")
+    ap.add_argument("--sem-times", action="store_true", help="não separa os times pela cor da camisa")
+    ap.add_argument("--preenchimento", type=float, default=0.0, help="opacidade da cor do time dentro da silhueta")
     a = ap.parse_args()
     res = processar_video(a.weights, a.video, a.out, conf=a.conf, imgsz=a.imgsz,
                           usar_ocr=not a.sem_ocr, max_frames=a.max_frames, csv_out=a.csv,
                           pesos_numero=a.pesos_numero, limiares_classe={"referee": a.conf_arbitro},
-                          max_arbitros=a.max_arbitros)
+                          max_arbitros=a.max_arbitros, silhueta=not a.sem_silhueta,
+                          pesos_silhueta=a.pesos_silhueta, identificar_times=not a.sem_times,
+                          preenchimento=a.preenchimento)
     print("Quadros:", res["quadros"], "| números finais:", res["numeros_finais"], "| eventos:", len(res["eventos"]))
 
 
